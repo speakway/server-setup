@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""服务器初始化 1.5
+"""服务器初始化 1.6
 Debian 12 / 13 · Ubuntu 22.04 / 24.04 · systemd + OpenSSH
 
 常用命令
@@ -10,6 +10,7 @@ Debian 12 / 13 · Ubuntu 22.04 / 24.04 · systemd + OpenSSH
     python3 server-setup.py apply --node       # 部署或复用 Node，等待业务流量
     python3 server-setup.py apply --mbps 300   # 300 Mbps
     python3 server-setup.py apply --rtt ping   # 跳过 443，直接 Ping
+    python3 server-setup.py check --ping-target 1.1.1.1  # 预览时指定 Ping 目标
     python3 server-setup.py apply --rtt 50     # 手动设为 50 ms
     python3 server-setup.py apply --no-reboot  # 本次不重启
     python3 server-setup.py --help             # 查看全部选项
@@ -352,6 +353,44 @@ PING_AUTO_MIN_MS = 10
 RTT_ROUNDS = 5
 RTT_MAX_IDLE_MS = 30000
 
+def host_or_ip(text):
+    text=text.strip().lower()
+    try:
+        ip=ipaddress.ip_address(text)
+    except ValueError:
+        name=text.removesuffix(".")
+        if (not 1<=len(name)<=253 or "." not in name or not re.search("[a-z]",name.split(".")[-1])
+                or not all(re.fullmatch("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",part) for part in name.split("."))):
+            raise ValueError("请填写 IP 或完整域名，不含协议、端口和路径。") from None
+        return name
+    if ("%" in text or ip.is_unspecified or ip.is_multicast or getattr(ip,"ipv4_mapped",None)
+            or str(ip)=="255.255.255.255"):
+        raise ValueError("需要单播 IPv4 或 IPv6 地址。")
+    return str(ip)
+
+def resolve_host(text):
+    target=host_or_ip(text)
+    try:
+        return (ipaddress.ip_address(target),)
+    except ValueError:
+        pass
+    # 独立进程限制 NSS/DNS 等待时间，一轮探测始终使用同一个解析结果。
+    query=("import socket,sys\n"
+           "for item in socket.getaddrinfo(sys.argv[1],None,0,socket.SOCK_STREAM): print(item[4][0])")
+    try:
+        answer=cmd(sys.executable,"-I","-c",query,target+".",timeout=10,optional=True)
+        ips={ipaddress.ip_address(host_or_ip(row)) for row in answer.splitlines()}
+    except (OSError,subprocess.TimeoutExpired,ValueError,RuntimeError):
+        ips=set()
+    require(ips,f"无法解析 {target}，请核对 DNS 记录。")
+    return tuple(sorted(ips,key=lambda ip:(ip.version,int(ip))))
+
+def ask_ping(args):
+    if not getattr(args,"ping_target",None):
+        args.ping_target=ask(f"Ping 目标 [{PING_TARGET}]  可填 IPv4、IPv6 或域名",PING_TARGET,host_or_ip)
+    return args.ping_target
+
+
 def traffic_batch(port):
     rows = cmd("ss","-HntOi","state","established",f"( sport = :{port} )",timeout=4)
     return dict(tcp_samples(rows,port))
@@ -360,8 +399,9 @@ def wait_rtt(args):
     global PHASE
     PHASE="等待业务流量与测量 RTT"
     mode, port, seconds = args.rtt_mode, args.rtt_port, args.wait_traffic
+    target=getattr(args,"ping_target",None) or PING_TARGET
     if mode not in (None,"tcp","auto") or not seconds:
-        return select_rtt(mode,port)
+        return select_rtt(mode,port,target=target)
     import select
     log(f"\n[等待业务流量 · TCP {port}]")
     if args.node:
@@ -376,10 +416,10 @@ def wait_rtt(args):
                 first=traffic_batch(port)
             except (RuntimeError,OSError,subprocess.TimeoutExpired):
                 log("读取连接失败，将按原模式重试。")
-                return select_rtt(mode,port)
+                return select_rtt(mode,port,target=target)
             if first:
                 log(f"✓ 发现 {len(first)} 条有效连接。")
-                return select_rtt(mode,port,first)
+                return select_rtt(mode,port,first,target)
             remaining=end-time.monotonic()
             if remaining<=0:
                 break
@@ -391,11 +431,11 @@ def wait_rtt(args):
                 time.sleep(min(2,remaining))
         if not args.guided:
             log("等待结束，按指定模式继续采样。")
-            return select_rtt(mode,port)
+            return select_rtt(mode,port,target=target)
         choice=ask("未检测到有效流量。1 继续等待  2 Ping  3 手动填写 RTT  4 保留缓冲区上限 [1]",
                    "1",lambda x: x if x in ("1","2","3","4") else invalid_choice())
         if choice=="2":
-            return select_rtt("ping",port)
+            return select_rtt("ping",port,target=ask_ping(args))
         if choice=="3":
             value=ask("RTT 毫秒数（1–2000，回车返回等待）",None,manual_ms)
             if value is not None:
@@ -473,18 +513,26 @@ def tcp_rtt(port=443, first=None):
         log("提示：有效连接少于 3 条，结果仅代表当前少量连接。")
     return chosen
 
-def ping_rtt(*, automatic):
+def ping_rtt(*, automatic, target=PING_TARGET):
     ping = shutil.which("ping")
     if not ping:
         log("提示：未安装 ping（iputils-ping），无法进行 ICMP 探测。")
         return None
-    log(f"正在从 服务器 Ping {PING_TARGET}，共 {RTT_ROUNDS} 次 …")
-    pattern = re.compile(r"(?m)^\s*\d+\s+bytes from " + re.escape(PING_TARGET)
+    try:
+        ip=resolve_host(target)[0]
+    except RuntimeError as exc:
+        log(f"提示：{exc} 本次跳过 Ping。")
+        return None
+    address=str(ip)
+    if address!=target:
+        field("Ping 解析结果",f"{target} → {address}")
+    log(f"正在从服务器 Ping {address}，共 {RTT_ROUNDS} 次 …")
+    pattern = re.compile(r"(?m)^\s*\d+\s+bytes from " + re.escape(address)
                          + r":.*?\btime([=<])\s*(\d+(?:\.\d+)?)\s*ms\b")
     samples = []
     for i in range(1, RTT_ROUNDS+1):
         try:
-            result = cmd(ping, "-n", "-c", "1", "-W", "2", PING_TARGET, timeout=3, optional=True)
+            result = cmd(ping, f"-{ip.version}", "-n", "-c", "1", "-W", "2", address, timeout=3, optional=True)
         except (OSError, subprocess.TimeoutExpired):
             result = ""
         reply = pattern.search(result)
@@ -497,7 +545,7 @@ def ping_rtt(*, automatic):
         if i < RTT_ROUNDS:
             time.sleep(0.25)
     if not samples:
-        log(f"提示：未收到来自 {PING_TARGET} 的有效回复。")
+        log(f"提示：未收到来自 {address} 的有效回复。")
         return None
     middle = median(samples)
     log(f"Ping 有效回复 {len(samples)}/{RTT_ROUNDS}，中位数 {middle:g} ms。")
@@ -505,12 +553,12 @@ def ping_rtt(*, automatic):
         if len(samples) < PING_AUTO_MIN_COUNT:
             log(f"注意：有效回复不足 {PING_AUTO_MIN_COUNT} 个，样本较少。")
         if middle < PING_AUTO_MIN_MS:
-            log(f"注意：延迟低于 {PING_AUTO_MIN_MS} ms，可能只测到了附近的 DNS 节点。")
+            log(f"注意：延迟低于 {PING_AUTO_MIN_MS} ms，目标可能离服务器很近。")
         if automatic:
             log("自动模式跳过该结果。可用 --rtt 指定实际业务延迟（毫秒）。")
             return None
     chosen = max(1, math.ceil(round(middle, 6)))
-    log(f"采用 Ping 估算的 RTT {chosen} ms，仅代表 服务器 到 {PING_TARGET} 的路径。")
+    log(f"采用 Ping 估算的 RTT {chosen} ms，仅代表服务器到 {address} 的路径。")
     return chosen
 
 def parse_rtt(value):
@@ -521,7 +569,7 @@ def parse_rtt(value):
         return int(mode)
     raise argparse.ArgumentTypeError("请填写 auto、tcp、ping 或 1 至 2000 的整数毫秒数。")
 
-def select_rtt(manual=None, port=443, first=None):
+def select_rtt(manual=None, port=443, first=None, target=PING_TARGET):
     # --no-ping 只控制本机的入站 Echo 应答，不参与出站 RTT 探测决策。
     if isinstance(manual, int):
         require(1 <= manual <= 2000, "RTT 需在 1 至 2000 ms 之间。")
@@ -534,11 +582,11 @@ def select_rtt(manual=None, port=443, first=None):
         if value is not None:
             return value
         if automatic:
-            log(f"未取得 TCP {port} 业务 RTT，自动改用 Ping {PING_TARGET}。")
+            log(f"未取得 TCP {port} 业务 RTT，自动改用 Ping {target}。")
     else:
         log(f"已指定 Ping 探测，跳过 TCP {port} 采样。")
     if manual != "tcp":
-        value = ping_rtt(automatic=automatic)
+        value = ping_rtt(automatic=automatic,target=target)
         if value is not None:
             return value
     log("提示：没有可用 RTT，保留 TCP 缓冲区上限，其他步骤继续。")
@@ -751,14 +799,16 @@ def bandwidth(value):
 def setup_questions(args, conn):
     require(sys.stdin.isatty(), "setup 需要交互终端。自动执行请使用 apply 和命令行参数。")
     require(conn, "请用 root 密钥直接 SSH 登录服务器再运行 setup。")
-    log("[服务器初始化 1.5 · 回车采用方括号内的默认值]")
+    log("[服务器初始化 1.6 · 回车采用方括号内的默认值]")
     field("当前主机名", os.uname().nodename)
     if not args.hostname:
         args.hostname = ask("主机名 [保持不变]", None, hostname_arg)
     if args.mbps is None:
         args.mbps = ask("套餐带宽 Mbps [500]", 500, bandwidth)
     if args.rtt is None:
-        args.rtt = ask("RTT [自动检测]  可填整数毫秒数、tcp 或 ping", "auto", parse_rtt)
+        args.rtt = ask("RTT [自动检测]  可填整数毫秒数、tcp 或 ping（下一步可填 IP 或域名）", "auto", parse_rtt)
+    if args.rtt=="ping" and not args.ping_target:
+        ask_ping(args)
     if args.docker is None:
         args.docker = ask("准备 Docker 和 Compose？[Y/n]  已安装则复用",True,yes_no)
     if args.docker and args.node is None:
@@ -2939,7 +2989,8 @@ HELP_DETAILS = """主机与状态
     --rtt ping   直接 Ping 5 次，按有效回复的中位数估算 RTT。
     --rtt 50     使用指定的整数毫秒数（1 至 2000），不探测。
 
-    · 经过中转时，TCP 只反映上一跳。Ping 只反映到公共 DNS 的路径。
+    · --ping-target 可填 IPv4、IPv6 或域名。域名优先 IPv4，5 次测量使用同一个地址。
+    · 经过中转时，TCP 只反映上一跳。Ping 只反映到指定目标的路径。
     · 自动回退要求至少 3 个有效回复且中位数不低于 10 ms。
     · 显式选择 ping 时会提示低延迟或样本不足，仍采用有效结果。
     · 无可用 RTT 时保留 TCP 缓冲区上限。--no-ping 只控制入站应答。
@@ -3022,6 +3073,8 @@ def parser():
                      help="覆盖根据 Swap 类型计算的建议值")
     net.add_argument("--fix-buffers", action="store_true", help="修正旧模板中 16 MiB 的 TCP 初始值")
 
+    net.add_argument("--ping-target",type=host_or_ip,metavar="IP或域名",
+                     help="指定 Ping 目标，默认 223.5.5.5。单独指定时直接 Ping，配合 --rtt auto 时用于回退")
     net.add_argument("--rtt-port",type=int,metavar="端口",help="采样业务 TCP 端口，默认 443，不修改 UFW 列表")
     net.add_argument("--wait-traffic",type=int,metavar="秒",help="采样前等待 0–3600 秒，部署 Node 默认 300，其余默认 0")
     node=p.add_argument_group("Docker 与 Remnawave Node")
@@ -3078,7 +3131,7 @@ def main():
     require(sys.platform == "linux" and os.geteuid() == 0, "请在 Linux 服务器上用 root 运行。")
     args.guided = args.action == "setup"
     if args.action not in ("setup","apply","check") and any(x is not None for x in
-            (args.docker,args.node,args.node_key_file,args.wait_traffic,args.rtt_port)):
+            (args.docker,args.node,args.node_key_file,args.wait_traffic,args.rtt_port,args.ping_target)):
         p.error("Docker、Node 和采样参数仅用于 setup、check 或 apply。")
     if args.node_key_file is not None:
         if not args.node_key_file or args.node is False:
@@ -3096,6 +3149,11 @@ def main():
         args.rtt_port=443
     if not 1<=args.rtt_port<=65535:
         p.error("--rtt-port 范围为 1–65535。")
+    if args.ping_target:
+        if args.rtt is None:
+            args.rtt="ping"
+        elif args.rtt not in ("auto","ping"):
+            p.error("--ping-target 只能配合 --rtt ping 或 --rtt auto 使用。")
     args.detected_node=False
     if args.action in ("setup","apply","check") and args.node is None and args.tcp is None and docker_active():
         try:
@@ -3195,7 +3253,7 @@ def main():
         field("业务 RTT",f"TCP {args.rtt_port}，最多等待 {args.wait_traffic} 秒后采样")
         args.rtt=None
     else:
-        args.rtt=select_rtt(mode,args.rtt_port)
+        args.rtt=select_rtt(mode,args.rtt_port,target=args.ping_target or PING_TARGET)
     describe(conn, args.mbps, args.rtt, args)
     field("软件维护"," / ".join(label for label, enabled in [
         ("单次升级",args.upgrade),("自动安全更新",args.security_updates),("清理无用依赖和 APT 缓存",args.cleanup)] if enabled) or "跳过")

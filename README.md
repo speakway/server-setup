@@ -1,4 +1,4 @@
-# Server Setup 1.5
+# Server Setup 1.6
 
 Debian 12 / 13、Ubuntu 22.04 / 24.04 服务器初始化脚本。需要 systemd、OpenSSH 和 Python 3，无需 pip。
 
@@ -11,6 +11,22 @@ bash <(curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/i
 ```
 
 启动器会下载并校验 Python 脚本。校验通过后更新 `/root/server-setup.py`，默认进入 `setup` 引导。按提示输入主机名、套餐带宽、延迟、Docker、Remnawave Node、端口和可选的 Komari 配置，核对预览后确认。最后输入 `n` 取消初始化，本机保留已下载的脚本。只想预览可在命令末尾加 `check`。
+
+## 自定义 Ping 目标
+
+在 RTT 提示中输入 `ping`，下一步填写 IPv4、IPv6 或完整域名。直接回车沿用 `223.5.5.5`。等待业务流量时选择「2 Ping」也可指定目标。请只填地址，不含协议、端口和路径。
+
+```bash
+python3 /root/server-setup.py check --ping-target 1.1.1.1
+python3 /root/server-setup.py check --ping-target 2606:4700:4700::1111
+python3 /root/server-setup.py check --ping-target example.com
+python3 /root/server-setup.py check --rtt auto --ping-target example.com
+```
+
+- 单独指定 `--ping-target` 会直接 Ping。配合 `--rtt auto` 时，先采集业务连接，只在没有有效 TCP 样本时使用指定目标。纯 TCP 模式和手填毫秒数不能与此参数同时使用。
+- 域名每轮解析一次，优先 IPv4，五次探测使用同一 IP。若要测特定线路，直接填对应 IP。请将示例域名替换为允许 Ping 的实际目标。
+- 解析失败或没有有效回复时，保留原 TCP 缓冲区上限。默认自动回退仍要求至少 3 个有效回复且中位数不低于 10 ms。手动选择 Ping 时会提示样本不足或延迟偏低，并使用有效结果。
+- 测量的是服务器到指定目标的往返延迟。探测目标只在本次运行使用，不改变出口网卡识别、入站 Ping 应答或防火墙规则。
 
 ## Docker 和 Remnawave Node
 
@@ -127,10 +143,10 @@ python3 /root/server-setup.py komari https://monitor.example.com:4430 --komari-a
 
 AD Key 不写入节点配置。节点独立 Token 存在 `/opt/komari/config.json`，供 Agent 持续运行。重复执行时复用同一面板的本地 Token。重装后若要接回旧节点，将 `--komari-auto` 换成 `--komari-token-file -`，按提示输入旧 Token。
 
-## 手动校验 1.5
+## 手动校验 1.6
 
 如需固定 Python 脚本的 SHA-256，可复制下面的命令。下载内容变化时将停止，保留旧文件。
 
 ```bash
-cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo '31378b00543b9447930e8a53a05288adaf4a056b7ec812bd0dfbba2635ffc872  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
+cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo '17b870eb705d70f1b71b664caab9fa9946d41b7b5a62c32eee1f1ea3262e7663  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
 ```
