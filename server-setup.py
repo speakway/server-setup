@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""服务器初始化 1.3
+"""服务器初始化 1.4
 Debian 12 / 13 · Ubuntu 22.04 / 24.04 · systemd + OpenSSH
 
 常用命令
@@ -685,7 +685,7 @@ def bandwidth(value):
 def setup_questions(args, conn):
     require(sys.stdin.isatty(), "setup 需要交互终端。自动执行请使用 apply 和命令行参数。")
     require(conn, "请用 root 密钥直接 SSH 登录服务器再运行 setup。")
-    log("[服务器初始化 1.3 · 回车采用方括号内的默认值]")
+    log("[服务器初始化 1.4 · 回车采用方括号内的默认值]")
     field("当前主机名", os.uname().nodename)
     if not args.hostname:
         args.hostname = ask("主机名 [保持不变]", None, hostname_arg)
@@ -1425,18 +1425,14 @@ def describe(conn, mbps, rtt, args):
         log("提示：内存余量较低，保留当前 TCP 缓冲区上限。")
     if any(int(before[k].split()[1]) >= 16 * MIB for k in (RX, TX)):
         log("提示：TCP 初始值达到 16 MiB。--fix-buffers 仅修正已知旧模板。")
-    log("")
-    log("[防火墙与维护计划]")
     if shutil.which("ufw"):
         if ufw_echo_patch({k: plan[k] for k in (PING4, PING6) if k in plan}) is not None:
             field("Ping 配置冲突", f"将同步 {UFW_SYSCTL} 中的 Echo 开关，保留其他设置")
         status = cmd("ufw","status","verbose")
-        field("UFW 当前状态","已启用" if status.startswith("Status: active") else
-              "未启用" if status.startswith("Status: inactive") else "待核实")
-        if (args.action == "check" or getattr(args,"guided",False)) and status.startswith("Status: active"):
-            show_rules(status)
     else:
-        field("UFW 当前状态","未安装，执行时安装")
+        status = None
+    preview_ufw(args,conn,status)
+    log("\n[系统维护计划]")
     if args.security_updates:
         preview_apt_units()
     if read(PENDING):
@@ -1551,58 +1547,164 @@ def added_destination(line):
         dest += "/" + words[words.index("proto")+1]
     return dest
 
-def ufw_plan(port, rules, active, limit_ssh=False):
-    login = PortRule("tcp",port,port)
-    require(not any(r.overlaps(login) for r in rules), "业务端口与 SSH 冲突。")
-    if read(Path("/proc/net/if_inet6")):
-        require(re.search(r'(?mi)^IPV6=["\x27]?yes', read(FW[0])),
-                "主机使用 IPv6 但 UFW 未管理 IPv6，请先检查 /etc/default/ufw。")
-    lines = [s.strip() for s in cmd("ufw", "show", "added").splitlines()
-             if s.strip().startswith("ufw ")]
-    commands = []
-    if lines:
-        log("检查到以下已有规则，请留意额外开放的端口和来源。")
-        log("\n".join(lines))
+class UfwChange(NamedTuple):
+    target: str
+    before: str
+    action: str
+    origin: str
+
+class UfwPlan(NamedTuple):
+    active: bool | None
+    commands: list
+    changes: list
+    conflicts: list
+    restrict_output: bool
+
+    def summary(self):
+        kinds = [c.action for c in self.changes]
+        new = sum(k.startswith("新增") for k in kinds)
+        return (f"新增 {new}  调整 {kinds.count('改为限频')}  保持 {kinds.count('保持不变')}  "
+                f"保留 {kinds.count('保留已有')}  删除 0  冲突 {len(self.conflicts)}")
+
+def existing_change(line, dest):
+    # 无法完整翻译的规则保留原命令，避免丢失接口、来源、方向和备注。
+    words = shlex.split(line.split(" comment ",1)[0])
+    action = {"allow":"放行","limit":"限频","deny":"拒绝","reject":"拒绝并回应"}.get(words[1])
+    if (action and dest and re.fullmatch(r"\d+(?::\d+)?/(tcp|udp)",dest)
+            and " comment " not in line and "on" not in words and "log" not in words
+            and "log-all" not in words and words.count("port")<=1
+            and ("to" not in words or words[words.index("to")+1]=="any")):
+        src = words[words.index("from")+1] if "from" in words else "any"
+        return UfwChange(dest.upper().replace(":","-"),action,"保留已有",
+                         "所有来源" if src=="any" else src)
+    return UfwChange("自定义规则","已配置","保留已有",line)
+
+def build_ufw_plan(port, rules, active, limit_ssh, lines, config, ipv6):
+    # active 为 None 表示还未安装 UFW，安装后须重新核对已有规则。
+    login = PortRule("tcp",port,port) if port else None
+    targets = ((login,) if login else ()) + tuple(rules)
+    commands, changes, conflicts = [], [], []
+    if login and any(r.overlaps(login) for r in rules):
+        conflicts.append("业务端口与 SSH 冲突。")
+    if active is not None and ipv6 and not re.search(r'(?mi)^IPV6=["\x27]?yes', config):
+        conflicts.append("主机使用 IPv6 但 UFW 未管理 IPv6，请先检查 /etc/default/ufw。")
     added = [(line,added_destination(line)) for line in lines]
+    used = set()
 
     def equivalents(r):
         return {"ufw " + " ".join(r.allow()),
                 f"ufw allow proto {r.proto} from {r.origin} to any port {r.span(':')}",
                 f"ufw allow from {r.origin} to any port {r.span(':')} proto {r.proto}"}
 
-    for rule in (login,*rules):
+    for rule in targets:
+        label = rule.label() + (" SSH" if rule == login else "")
+        origin = "所有来源" if rule.origin=="any" else rule.origin
         related = [line for line,dest in added if dest and overlaps_target(dest,rule)]
+        def record(before, action, src=origin):
+            changes.append(UfwChange(label,before,action,src))
+        def conflict(reason):
+            record("已有规则","冲突")
+            conflicts.append(f"{rule.label()} {reason}")
         if rule==login and limit_ssh:
-            if f"ufw limit {port}/tcp" in related:
-                log("保留已有 SSH 限频规则，请确认它的优先级。")
-                continue
-            if related:
-                if related == [f"ufw allow {port}/tcp"]:
-                    commands.extend([["insert","1","limit",login.target()],
-                                     ["--force","delete","allow",login.target()]])
-                    continue
-                raise RuntimeError("SSH 已有自定义规则，不能安全自动替换。若需保留现有策略，请用 --no-limit-ssh。")
-            commands.append(["limit",login.target()])
+            limit_line = f"ufw limit {login.target()}"
+            if limit_line in related:
+                used.add(limit_line)
+                record("限频","保持不变")
+            elif related == [f"ufw allow {login.target()}"]:
+                used.update(related)
+                commands.extend([["insert","1","limit",login.target()],
+                                 ["--force","delete","allow",login.target()]])
+                record("放行","改为限频")
+            elif related:
+                conflict("SSH 已有自定义规则，不能安全自动替换。若需保留现有策略，请用 --no-limit-ssh。")
+            else:
+                record("无匹配规则","新增限频")
+                commands.append(["limit",login.target()])
             continue
         if rule.origin != "any":
             acceptable = set().union(*(equivalents(r) for r in rules if r[:3]==rule[:3]))
-            require(all(line in acceptable for line in related),
-                    f"{rule.label()} 已有其他来源或自定义规则，无法保证访问范围，未覆盖。")
-        if equivalents(rule).intersection(related):
-            continue
-        if related and rule.origin=="any":
-            if rule==login and active:
-                log("保留现有 SSH 端口访问限制，不扩大来源。")
+            if any(line not in acceptable for line in related):
+                conflict("已有其他来源或自定义规则，无法保证访问范围，未覆盖。")
                 continue
-            raise RuntimeError(f"{rule.label()} 与已有规则重叠，不自动扩大访问范围。")
-        commands.append(rule.allow())
-    if not re.search(r'(?m)^DEFAULT_INPUT_POLICY=["\x27]?DROP\b', read(FW[0])):
-        commands.append(["default", "deny", "incoming"])
-    if re.search(r'(?m)^DEFAULT_OUTPUT_POLICY=["\x27]?(DROP|REJECT)\b', read(FW[0])):
-        log("注意：保留现有 UFW 出站限制，不主动扩大出站权限。")
+        exact = equivalents(rule).intersection(related)
+        if exact:
+            used.update(exact)
+            record("放行","保持不变")
+        elif related and rule.origin=="any":
+            if rule==login and active:
+                # 逐条列在已有规则中，避免将自定义 SSH 规则显示为全网放行。
+                continue
+            conflict("与已有规则重叠，不自动扩大访问范围。")
+        else:
+            record("无匹配规则","新增放行")
+            commands.append(rule.allow())
+    changes.extend(existing_change(line,dest) for line,dest in added if line not in used)
+    if active is not None and not re.search(r'(?m)^DEFAULT_INPUT_POLICY=["\x27]?DROP\b',config):
+        commands.append(["default","deny","incoming"])
+    restricted = bool(re.search(r'(?m)^DEFAULT_OUTPUT_POLICY=["\x27]?(DROP|REJECT)\b',config))
     if not active:
-        commands.append(["--force", "enable"])
-    return commands
+        commands.append(["--force","enable"])
+    return UfwPlan(active,commands,changes,conflicts,restricted)
+
+def read_ufw_plan(port, rules, active, limit_ssh):
+    if active is None:
+        return build_ufw_plan(port,rules,None,limit_ssh,[],"",False)
+    lines = [s.strip() for s in cmd("ufw","show","added").splitlines()
+             if s.strip().startswith("ufw ")]
+    return build_ufw_plan(port,rules,active,limit_ssh,lines,read(FW[0]),bool(read(Path("/proc/net/if_inet6"))))
+
+def show_ufw_plan(plan):
+    log("\n[防火墙变更计划 · UFW]")
+    if plan.active is None:
+        field("UFW","未安装，按空规则预估。安装后复核再启用")
+    elif not plan.active:
+        field("UFW","未启用，以下为已保存的规则和启用计划")
+    else:
+        field("UFW","已启用")
+    field("默认入站","改为拒绝" if ["default","deny","incoming"] in plan.commands else
+          "拒绝（安装后核对）" if plan.active is None else "拒绝（保持）")
+    if plan.restrict_output:
+        field("默认出站","保留现有限制")
+    def pad(s, width):
+        size = sum(2 if unicodedata.east_asian_width(c) in ("W","F") else 1 for c in s)
+        return s + " "*max(2,width-size)
+    log("")
+    if plan.changes:
+        log("  "+pad("端口 / 协议",20)+pad("已有配置",14)+pad("执行计划",12)+"来源或原规则")
+        for target,before,action,origin in plan.changes:
+            log("  "+pad(target,20)+pad(before,14)+pad(action,12)+origin)
+    else:
+        log("  未发现已有规则，本次不新增业务端口。")
+    log("\n  "+plan.summary())
+    if any(c.action=="保留已有" for c in plan.changes):
+        log("提示：未选中的已有规则会保留，输入 none 不会关闭旧端口。")
+    for reason in plan.conflicts:
+        log("注意："+reason)
+
+def preview_ufw(args, conn, status):
+    if status is not None:
+        require(status.startswith(("Status: active","Status: inactive")), "无法确认 UFW 状态。")
+    active = status.startswith("Status: active") if status is not None else None
+    plan = read_ufw_plan(conn[3] if conn else None,args.rules,active,args.limit_ssh)
+    show_ufw_plan(plan)
+    if not conn:
+        log("提示：未检测到 SSH 会话，暂不预估 SSH 规则。")
+    args.ufw_preview = plan
+    require(not plan.conflicts, "防火墙计划存在冲突，请核对上方规则。本次未应用变更。")
+
+def ufw_plan(port, rules, active, limit_ssh=False, expected=None):
+    plan = read_ufw_plan(port,rules,active,limit_ssh)
+    if expected is not None and expected.active is None:
+        # 允许刚安装的 UFW 自带默认策略，不自动接受预览之外的端口规则。
+        changed = bool(plan.active or plan.changes != expected.changes or plan.restrict_output)
+    else:
+        changed = expected is not None and plan != expected
+    if changed or plan.conflicts:
+        show_ufw_plan(plan)
+        require(not plan.conflicts, "，".join(plan.conflicts))
+        raise RuntimeError("预览后防火墙规则或策略已变化，未应用网络变更。请核对后重新运行。")
+    return plan.commands
+
 
 def save_files(d, paths):
     saved = {}
@@ -1687,7 +1789,7 @@ def recover(d):
         raise
 
 def start(args, conn, active, rules):
-    fw = ufw_plan(conn[3], rules, active, getattr(args, "limit_ssh", False))
+    fw = ufw_plan(conn[3],rules,active,getattr(args,"limit_ssh",False),getattr(args,"ufw_preview",None))
     before = values()
     ram, free = machine()
     alg = netval("net.ipv4.tcp_available_congestion_control").split()
@@ -2538,6 +2640,7 @@ HELP_DETAILS = """主机与状态
     · 无可用 RTT 时保留 TCP 缓冲区上限。--no-ping 只控制入站应答。
 
 登录与防火墙
+    · setup、check 和 apply 均显示防火墙变更对比。按 UFW 规则统计，范围算一项，SSH 放行改限频算调整。
     · UFW 使用当前 SSH 端口，已有规则可能放行其他端口。
     · TCP 回车采用 443，UDP 回车不新增。输入 none 不新增对应协议的公网放行，保留已有规则。
     · 例如 --tcp 443,8443,8000-8010 --udp none。范围包含当前 SSH 端口时会单独排除该 TCP 端口。
@@ -2732,15 +2835,12 @@ def main():
         log("[只读检查 · 不修改系统]")
     args.rtt = select_rtt(args.rtt)
     describe(conn, args.mbps, args.rtt, args)
-    if conn:
-        field("SSH",f"{conn[3]}/TCP  " + ("限制新连接频率" if args.limit_ssh else "不新增限频规则"))
-    print_ports(args.rules)
     field("软件维护"," / ".join(label for label, enabled in [
         ("单次升级",args.upgrade),("自动安全更新",args.security_updates),("清理无用依赖和 APT 缓存",args.cleanup)] if enabled) or "跳过")
     if args.action == "check":
         if args.komari:
             komari_plan(args, preview=True)
-        log("✓ 只读预览完成，尚未修改系统。执行 apply 时会进一步检查端口与规则冲突。")
+        log("✓ 只读预览完成，尚未修改系统。执行时会重新核对防火墙计划。")
         return
     require(Path("/run/systemd/system").is_dir() and
             re.search(r'(?m)^ID=["\x27]?(debian|ubuntu)["\x27]?$', read(Path("/etc/os-release"))),
@@ -2762,7 +2862,8 @@ def main():
             field("主机名", args.hostname.lower() if args.hostname else os.uname().nodename)
             field("带宽", f"{args.mbps} Mbps")
             field("SSH", f"{conn[3]}/TCP，禁止 root 密码登录" + ("，限制新连接频率" if args.limit_ssh else ""))
-            field("UFW", "默认拒绝入站，保留已有规则")
+            if getattr(args,"ufw_preview",None):
+                field("UFW 规则", args.ufw_preview.summary())
             print_ports(args.rules)
             field("Komari 探针", args.komari or "跳过")
             field("自动重启", "本次跳过" if args.no_reboot else "仅系统要求时，成功后延迟 60 秒")

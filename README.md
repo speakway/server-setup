@@ -1,4 +1,4 @@
-# Server Setup 1.3
+# Server Setup 1.4
 
 Debian 12 / 13、Ubuntu 22.04 / 24.04 服务器初始化脚本。需要 systemd、OpenSSH 和 Python 3，无需 pip。
 
@@ -24,6 +24,32 @@ bash <(curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/i
 - 当前 SSH 端口自动识别，默认限制新连接频率。输入的 TCP 范围即使包含 SSH 端口，也会排除该端口，SSH 仍单独管理。同号 UDP 可独立配置。
 - 填在公网列表里的端口会向所有来源放行。管理服务如需限制来源，使用下方的 `--allow-from`。脚本保留自定义规则，遇到冲突会提示核对。
 - 1.3 移除了 `--panel` 和固定的管理端口。全新机器不再默认开放 2222。使用该端口的节点，记得按实际需要添加放行。
+
+### 执行前对比防火墙变更
+
+在已经装好业务程序的机器上，可先让客户端通过 TCP 443 传输数据，再执行初始化，方便脚本采集连接 RTT。无需重新安装 Docker 或 Node。
+
+用 `check` 可以只看计划。下面的示例假设已有 SSH 限频、TCP 443 和 8443 放行规则。
+
+```bash
+python3 /root/server-setup.py check --tcp 443,9443 --udp none
+```
+
+```text
+[防火墙变更计划 · UFW]
+  UFW               已启用
+  默认入站          拒绝（保持）
+
+  端口 / 协议         已有配置      执行计划    来源或原规则
+  22/TCP SSH          限频          保持不变    所有来源
+  443/TCP             放行          保持不变    所有来源
+  9443/TCP            无匹配规则    新增放行    所有来源
+  8443/TCP            放行          保留已有    所有来源
+
+  新增 1  调整 0  保持 2  保留 1  删除 0  冲突 0
+```
+
+表格按 UFW 保存的规则统计，连续端口范围算一项。同一条规则的 IPv4、IPv6 实际生效情况在执行后复核。SSH 普通放行改成限频记为一次调整。未安装 UFW 时按空规则预估，停用时会列出已保存的规则。发现冲突会停止，执行前若计划变化也会提示重新核对。
 
 ### 仅允许指定来源
 
@@ -68,10 +94,10 @@ python3 /root/server-setup.py komari https://monitor.example.com:4430 --komari-a
 
 AD Key 不写入节点配置。节点独立 Token 存在 `/opt/komari/config.json`，供 Agent 持续运行。重复执行时复用同一面板的本地 Token。重装后若要接回旧节点，将 `--komari-auto` 换成 `--komari-token-file -`，按提示输入旧 Token。
 
-## 手动校验 1.3
+## 手动校验 1.4
 
 如需固定 Python 脚本的 SHA-256，可复制下面的命令。下载内容变化时将停止，保留旧文件。
 
 ```bash
-cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo '90260852ddf63babe797689e4172ad350a534be39441e01072548f94074f0b72  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
+cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo 'b10cae930baedb62285a694f87ac38982edc7b32f15f19c4397e9d742c0e3a2e  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
 ```
