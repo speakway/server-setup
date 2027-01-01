@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""服务器初始化 1.2
+"""服务器初始化 1.3
 Debian 12 / 13 · Ubuntu 22.04 / 24.04 · systemd + OpenSSH
 
 常用命令
+    python3 server-setup.py setup              # 交互引导，预览后确认
     python3 server-setup.py status             # 只读查看当前状态
     python3 server-setup.py check              # 只读预览
     python3 server-setup.py apply              # 500 Mbps
@@ -26,13 +27,14 @@ Komari 探针（可选）
 默认行为
     · 启用 BBR + fq，保留已有自定义队列。
     · 禁止 root 密码登录，限制 SSH 连接频率，关闭 Ping 应答。
-    · 向公网放行 TCP 443 和 2222。可用 --panel 限制面板来源。
+    · 默认新增 TCP 443，UDP 不新增。--tcp none 可跳过 443，已有规则不会删除。
     · 检查 Swap，升级软件，解除 APT 更新任务屏蔽并启用安全更新，清理无用依赖。
     · 检查时间和磁盘，限制 journald 日志。只有指定 --hostname 才改主机名。
     · 最终检查通过后删除临时备份。仅在系统要求时延迟 60 秒重启。
 """
 
 import argparse
+from typing import NamedTuple
 from collections import deque
 import contextlib
 import hashlib
@@ -560,15 +562,153 @@ def preflight(conn):
     return key
 
 def source(value):
-    if value == "any":
-        return value
     try:
         net = ipaddress.ip_network(value, strict=True)
     except ValueError:
-        raise ValueError("面板来源仅支持 IP、CIDR 网段或 any，不支持域名。") from None
+        raise ValueError("限制来源请填写 IP 或 CIDR 网段，不支持域名。") from None
     require(net.prefixlen > 0 and not net.is_multicast and not net.is_unspecified,
-            "请指定有效的面板 IP/网段。公开访问须明确填 any。")
+            "请指定有效的 IP 或网段。公网端口用 --tcp 或 --udp 设置。")
     return str(net.network_address) if net.num_addresses == 1 else str(net)
+
+class PortRule(NamedTuple):
+    proto: str
+    first: int
+    last: int
+    origin: str = "any"
+
+    def span(self, sep="-"):
+        return str(self.first) if self.first == self.last else f"{self.first}{sep}{self.last}"
+
+    def target(self):
+        return f"{self.span(':')}/{self.proto}"
+
+    def label(self):
+        return f"{self.span()}/{self.proto.upper()}"
+
+    def overlaps(self, other):
+        return self.proto == other.proto and self.first <= other.last and other.first <= self.last
+
+    def allow(self):
+        if self.origin == "any":
+            return ["allow", self.target()]
+        return ["allow","proto",self.proto,"from",self.origin,"to","any","port",self.span(":")]
+
+def parse_ports(value):
+    value = value.strip().lower().replace("，", ",")
+    if value == "none":
+        return ()
+    spans = []
+    for item in value.split(","):
+        m = re.fullmatch(r"([0-9]{1,5})(?:\s*-\s*([0-9]{1,5}))?", item.strip())
+        if not m:
+            raise argparse.ArgumentTypeError("填写端口、逗号列表或范围，如 443,8000-8010。none 只能单独输入。")
+        lo, hi = int(m[1]), int(m[2] or m[1])
+        if not 1 <= lo <= hi <= 65535:
+            raise argparse.ArgumentTypeError("端口须在 1–65535 之间，范围从小到大填写。")
+        spans.append((lo, hi))
+    merged = []
+    for lo, hi in sorted(spans):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0],max(hi, merged[-1][1]))
+        else:
+            merged.append((lo,hi))
+    return tuple(merged)
+
+def parse_restricted(value):
+    m = re.fullmatch(r"([0-9]+(?:-[0-9]+)?)/(tcp|udp)=(.+)", value.strip(), re.I)
+    if not m or m[3].lower() == "any" or "%" in m[3]:
+        raise argparse.ArgumentTypeError("格式如 8443/tcp=203.0.113.5 或 5000-5010/udp=2001:db8::/64。")
+    lo, hi = parse_ports(m[1])[0]
+    try:
+        addr = source(m[3])
+    except (ValueError, RuntimeError) as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+    return PortRule(m[2].lower(),lo,hi,addr)
+
+def port_plan(args, ssh=None):
+    rules = []
+    for proto, spans in (("tcp", args.tcp if args.tcp is not None else ((443,443),)),
+                         ("udp", args.udp or ())):
+        for lo, hi in spans:
+            if proto == "tcp" and ssh and lo <= ssh <= hi:
+                log(f"提示：{ssh}/TCP 由 SSH 策略单独管理，已从公网端口中排除。")
+                if lo < ssh:
+                    rules.append(PortRule(proto,lo,ssh-1))
+                if ssh < hi:
+                    rules.append(PortRule(proto,ssh+1,hi))
+            else:
+                rules.append(PortRule(proto,lo,hi))
+    for rule in dict.fromkeys(args.allow_from):
+        require(not (rule.proto == "tcp" and ssh and rule.first <= ssh <= rule.last),
+                "来源规则不能覆盖当前 SSH 端口。")
+        for item in rules:
+            if item.overlaps(rule):
+                require(item.origin != "any", f"{rule.label()} 同时指定了公网和限制来源，请从 --{rule.proto} 移除该端口，无其他端口时填 none。")
+                require(item[:3] == rule[:3], "来源限制的端口范围部分重叠，请拆分后再试。")
+        rules.append(rule)
+    return tuple(rules)
+
+def print_ports(rules):
+    for proto in ("tcp","udp"):
+        spans = [r.span() for r in rules if r.proto==proto and r.origin=="any"]
+        field(proto.upper()+" 公网放行", ", ".join(spans) if spans else "本次不新增")
+    for r in rules:
+        if r.origin != "any":
+            field(r.label(), "仅允许 " + r.origin)
+    field("已有规则","保留其他规则，none 不会关闭已开放的端口")
+
+def ask(prompt, default, parse=str):
+    while True:
+        try:
+            value = input("  " + prompt + "\n  › ").strip()
+        except EOFError:
+            raise RuntimeError("输入中断，取消初始化。") from None
+        if not value:
+            return default
+        try:
+            return parse(value)
+        except (argparse.ArgumentTypeError, ValueError, RuntimeError) as exc:
+            log("请重新输入，" + str(exc))
+
+def yes_no(value):
+    if value.lower() in ("y","yes","是"):
+        return True
+    if value.lower() in ("n","no","否"):
+        return False
+    raise ValueError("输入 y 或 n。")
+
+def bandwidth(value):
+    if not re.fullmatch(r"[0-9]{1,6}", value) or not 1 <= int(value) <= 100000:
+        raise argparse.ArgumentTypeError("带宽须为 1–100000 之间的整数，单位 Mbps。")
+    return int(value)
+
+def setup_questions(args, conn):
+    require(sys.stdin.isatty(), "setup 需要交互终端。自动执行请使用 apply 和命令行参数。")
+    require(conn, "请用 root 密钥直接 SSH 登录服务器再运行 setup。")
+    log("[服务器初始化 1.3 · 回车采用方括号内的默认值]")
+    field("当前主机名", os.uname().nodename)
+    if not args.hostname:
+        args.hostname = ask("主机名 [保持不变]", None, hostname_arg)
+    if args.mbps is None:
+        args.mbps = ask("套餐带宽 Mbps [500]", 500, bandwidth)
+    if args.rtt is None:
+        args.rtt = ask("RTT [自动检测]  可填整数毫秒数、tcp 或 ping", "auto", parse_rtt)
+    log("\n[防火墙 · 公网端口，保留已有放行规则]")
+    field("SSH 端口", f"{conn[3]}/TCP（自动识别，单独管理）")
+    if args.tcp is None:
+        if conn[3] == 443:
+            args.tcp = ask("放行 TCP 端口 [无]  443 已用于 SSH，回车或 none 不新增。例 8443,9000-9010", (), parse_ports)
+        else:
+            args.tcp = ask("放行 TCP 端口 [443]  回车放行 443，none 不新增。例 443,2222,8000-8010",
+                           ((443,443),), parse_ports)
+    if args.udp is None:
+        args.udp = ask("放行 UDP 端口 [无]  回车或 none 不新增。例 443,5000-5010", (), parse_ports)
+    log("\n[可选探针]")
+    if args.komari is None and ask("安装 Komari 探针？[Y/n]", True, yes_no):
+        args.komari = ask("Komari 面板 HTTPS 地址 [回车跳过]", None, komari_url)
+    if args.komari and args.komari_token_file is None and args.komari_ad_key_file is None:
+        args.komari_auto = True
+
 
 def field(label, value):
     width = sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in label)
@@ -818,7 +958,7 @@ def show_rules(status):
         if not line.strip() or re.fullmatch(r"[-\s]+",line):
             continue
         count+=1
-        match=re.fullmatch(r"(\d+/(?:tcp|udp))( \(v6\))?\s+(ALLOW|DENY|LIMIT|REJECT) IN\s+(.+)",line)
+        match=re.fullmatch(r"(\d+(?::\d+)?/(?:tcp|udp))( \(v6\))?\s+(ALLOW|DENY|LIMIT|REJECT) IN\s+(.+)",line)
         if not match:
             log("  "+line)
             continue
@@ -1025,106 +1165,129 @@ def incoming_rules(status):
                 pass
         yield family, dest, action, origin
 
-def covers_tcp(dest, port):
-    target = dest.split()[0]
-    if target == "Anywhere":
-        return True
-    if "/" in target and not target.endswith("/tcp"):
-        return False
-    for part in target.split("/")[0].split(","):
-        nums = part.split(":")
-        if all(n.isdigit() for n in nums) and int(nums[0]) <= port <= int(nums[-1]):
-            return True
-    return False
+def target_spans(dest, proto):
+    # UFW 使用冒号表示范围。带接口约束的规则也可能覆盖目标端口。
+    token = dest.split()[0]
+    numbers, _, protocol = token.partition("/")
+    if protocol and protocol != proto:
+        return ()
+    if numbers == "Anywhere":
+        return ((1,65535),)
+    try:
+        return parse_ports(numbers.replace(":","-"))
+    except argparse.ArgumentTypeError:
+        return ()
 
-def audit_rules(status, ssh, panel=None, limit=True, ipv6=None):
-    # panel=None 表示 status 未给出目标网段，展示实际来源，不假定必须公开。
+def overlaps_target(dest, rule):
+    return any(a<=rule.last and rule.first<=b for a,b in target_spans(dest,rule.proto))
+
+def observed_ports(rows, ssh):
+    found = {}
+    for _, dest, action, _ in rows:
+        if action not in ("ALLOW","LIMIT"):
+            continue
+        for proto in ("tcp","udp"):
+            for lo, hi in target_spans(dest,proto):
+                if (lo,hi)==(1,65535) or (proto=="tcp" and lo==hi==ssh):
+                    continue
+                found[PortRule(proto,lo,hi)] = None
+    return tuple(found)
+
+def audit_rules(status, ssh, rules=None, limit=True, ipv6=None):
     rows = list(incoming_rules(status))
     issues, notes = [], []
     if not status.startswith("Status: active") or "deny (incoming)" not in status.split("\nTo",1)[0]:
         return ["UFW 未启用或默认入站策略不是拒绝"], []
     if ipv6 is None:
         ipv6 = bool(read(Path("/proc/net/if_inet6"))) or any(row[0]==6 for row in rows)
-    if panel not in (None,"any") and ipaddress.ip_network(panel).version == 6 and not ipv6:
-        issues.append("指定了 IPv6 面板来源，但未检测到 IPv6 规则或接口")
-    targets = [p for p in (ssh,443,2222) if p]
+    login = PortRule("tcp",ssh,ssh) if ssh else None
+    targets = ([login] if login else []) + list(rules or ())
+    if not ipv6 and any(r.origin != "any" and ipaddress.ip_network(r.origin).version==6 for r in targets):
+        issues.append("指定了 IPv6 来源，但未检测到 IPv6 规则或接口")
     for family in ([4,6] if ipv6 else [4]):
-        rules = [(d,a,s) for f,d,a,s in rows if f==family]
-        for port in targets:
-            tag = f"IPv{family} {port}/TCP"
-            needed = "LIMIT" if port==ssh and limit else "ALLOW"
-            src = panel if port==2222 else "any"
-            matches = [(d,a,s) for d,a,s in rules if covers_tcp(d, port)]
-            if port == ssh and not limit:
+        current = [(d,a,s) for f,d,a,s in rows if f==family]
+        for rule in targets:
+            tag = f"IPv{family} {rule.label()}"
+            matches = [row for row in current if overlaps_target(row[0],rule)]
+            if rule == login and not limit:
                 if not any(a in ("LIMIT","ALLOW") for _,a,_ in matches):
                     notes.append(tag + " 未识别到 SSH 放行规则，请核对自定义策略")
                 continue
-            if src is None:
-                continue
-            wanted = src == "any" or ipaddress.ip_network(src).version == family
-            correct = (f"{port}/tcp", needed, src)
+            needed = "LIMIT" if rule==login else "ALLOW"
+            wanted = rule.origin=="any" or ipaddress.ip_network(rule.origin).version==family
+            correct = (rule.target(), needed, rule.origin)
+            allowed = {r.origin for r in targets if r[:3]==rule[:3]}
             if wanted and correct not in matches:
-                issues.append(tag + " 缺少" + ("限频" if needed=="LIMIT" else "放行") + "规则，来源 " + src)
-            for i, rule in enumerate(matches):
-                dest, action, origin = rule
-                if rule == correct:
+                issues.append(tag + " 缺少" + ("限频" if needed=="LIMIT" else "放行") + "规则，来源 " + rule.origin)
+            for i, row in enumerate(matches):
+                dest, action, origin = row
+                if row == correct:
                     continue
-                if port == 2222 and panel != "any" and action in ("ALLOW","LIMIT"):
-                    issues.append(tag + f" 存在额外放行 {dest} 来自 {origin}，请核对 --panel")
+                if rule.origin!="any" and action in ("ALLOW","LIMIT") and origin not in allowed:
+                    issues.append(tag + f" 存在额外放行 {dest} 来自 {origin}，请核对来源限制")
                 if wanted and correct in matches and i < matches.index(correct):
-                    if origin == "any" and " on " not in dest and (action in ("DENY","REJECT") or needed=="LIMIT" and action=="ALLOW"):
+                    if origin in ("any",rule.origin) and " on " not in dest and (
+                            action in ("DENY","REJECT") or needed=="LIMIT" and action=="ALLOW"):
                         issues.append(tag + f" 的目标规则被前面的 {action} 规则覆盖")
-                    else:
+                    elif action in ("DENY","REJECT") or origin not in allowed:
                         notes.append(tag + " 存在更靠前的自定义规则，请核对顺序")
-        for dest,action,origin in rules:
-            if action in ("ALLOW","LIMIT") and dest not in {f"{p}/tcp" for p in targets}:
-                notes.append(f"额外入站规则 IPv{family} {dest} {action} 来自 {origin}")
-    if panel is None and not any(d=="2222/tcp" and a=="ALLOW" for _,d,a,_ in rows):
-        notes.append("未识别到 2222/TCP 放行规则")
+        if rules is not None:
+            known = {r.target() for r in targets}
+            for dest,action,origin in current:
+                if action in ("ALLOW","LIMIT") and dest not in known:
+                    notes.append(f"已有额外入站规则 IPv{family} {dest} {action} 来自 {origin}")
     return list(dict.fromkeys(issues)), list(dict.fromkeys(notes))
 
-def port_report(report, ssh, panel=None, limit=True, status=None):
-    log("\n[本机 TCP 监听与 UFW · 不测试公网连通性]")
-    try:
-        listeners = cmd("ss","-H","-ltnp").splitlines()
-    except (RuntimeError,OSError,subprocess.TimeoutExpired):
-        listeners = None
-    for port in dict.fromkeys([ssh,443,2222]):
-        if not port:
-            continue
-        label = f"{port}/TCP"
-        if listeners is None:
-            report(label, "无法读取监听信息", "warn")
-            continue
-        addresses, processes = set(), set()
-        for row in listeners:
-            cells = row.split()
-            if len(cells)<4 or not cells[3].endswith(":"+str(port)):
-                continue
-            addr = cells[3].rsplit(":",1)[0].strip("[]")
-            addresses.add(addr)
-            processes.update(re.findall(r'\("([\w.+-]+)"',row))
-        if not addresses:
-            report(label, "未监听" + ("" if port==ssh else "，未部署节点时可忽略"), "fail" if port==ssh else "warn")
-        elif all(a=="::1" or a.startswith("127.") for a in addresses):
-            report(label, "仅本机回环监听", "warn")
-        elif port==ssh and processes and not processes.intersection({"sshd","systemd","sshd-session"}):
-            report(label, "监听进程不是 SSH 或 systemd，请核对端口", "fail")
-        else:
-            report(label, "监听中  " + ", ".join(sorted(processes)), "ok")
+def port_report(report, ssh, rules=None, limit=True, status=None):
+    log("\n[本机端口与 UFW · 不测试公网连通性]")
     if status is None:
         status = cmd("ufw","status","verbose")
         show_rules(status)
-    issues, notes = audit_rules(status,ssh,panel,limit)
+    requested = observed_ports(incoming_rules(status),ssh) if rules is None else rules
+    login = PortRule("tcp",ssh,ssh) if ssh else None
+    targets = ([login] if login else []) + [r._replace(origin="any") for r in requested]
+    sockets = {}
+    for rule in dict.fromkeys(targets):
+        proto, lo, hi, _ = rule
+        label = rule.label()
+        if proto not in sockets:
+            try:
+                sockets[proto] = cmd("ss","-H","-ltnp" if proto=="tcp" else "-lunp").splitlines()
+            except (RuntimeError,OSError,subprocess.TimeoutExpired):
+                sockets[proto] = None
+        if sockets[proto] is None:
+            report(label, "无法读取监听信息", "warn")
+            continue
+        addresses, processes, ports = set(), set(), set()
+        for row in sockets[proto]:
+            cells = row.split()
+            if len(cells)<4:
+                continue
+            addr, _, number = cells[3].rpartition(":")
+            if not number.isdigit() or not lo<=int(number)<=hi:
+                continue
+            addresses.add(addr.strip("[]"))
+            ports.add(int(number))
+            processes.update(re.findall(r'\("([\w.+-]+)"',row))
+        if not addresses:
+            report(label, "未监听" + ("" if rule==login else "，未部署业务时可忽略"), "fail" if rule==login else "warn")
+        elif all(a=="::1" or a.startswith("127.") for a in addresses):
+            report(label, "仅本机回环监听", "warn")
+        elif rule==login and processes and not processes.intersection({"sshd","systemd","sshd-session"}):
+            report(label, "监听进程不是 SSH 或 systemd，请核对端口", "fail")
+        else:
+            count = f"{len(ports)}/{hi-lo+1} 个端口" if lo!=hi else ""
+            report(label, count+"监听中  " + ", ".join(sorted(processes)), "ok")
+    issues, notes = audit_rules(status,ssh,rules,limit)
     for item in issues:
         report("UFW", item, "fail")
     for item in notes:
         report("UFW", item, "warn")
     if not issues:
-        report("UFW", "已启用，默认拒绝入站" + ("，2222 来源见上表" if panel is None else "，已核对目标规则"), "ok")
+        report("UFW", "已启用，默认拒绝入站" + ("，展示当前规则" if rules is None else "，已核对目标规则"), "ok")
     return issues
 
-def system_status(panel=None, limit=True):
+def system_status(options=None, limit=True):
     totals = dict(ok=0,warn=0,fail=0,skip=0)
     def report(key, value, level="ok"):
         totals[level] += 1
@@ -1180,7 +1343,8 @@ def system_status(panel=None, limit=True):
         desc = "root 密码登录" + root_policy(cfg) + "，公钥认证 " + cfg.get("pubkeyauthentication","?")
         report("SSH 认证", desc + ("" if conn else "（全局配置）"), "ok" if ssh_ok(cfg) else "warn")
     with probe("UFW 规则", "fail"):
-        port_report(report, ssh, panel, limit)
+        rules = port_plan(options, ssh) if options is not None else None
+        port_report(report, ssh, rules, limit)
     log("\n[系统维护]")
     with probe("系统日志"):
         active = cmd("systemctl","is-active","systemd-journald.service",optional=True) == "active"
@@ -1269,7 +1433,7 @@ def describe(conn, mbps, rtt, args):
         status = cmd("ufw","status","verbose")
         field("UFW 当前状态","已启用" if status.startswith("Status: active") else
               "未启用" if status.startswith("Status: inactive") else "待核实")
-        if args.action == "check" and status.startswith("Status: active"):
+        if (args.action == "check" or getattr(args,"guided",False)) and status.startswith("Status: active"):
             show_rules(status)
     else:
         field("UFW 当前状态","未安装，执行时安装")
@@ -1310,7 +1474,7 @@ def final_summary(conn, args):
     require(ssh_ok(cfg),"当前 root 认证策略与预期不符，请保留窗口并检查 sshd -T。")
     def show(key, value, level):
         field(key, {"ok":"", "warn":"注意 ", "fail":"失败 "}[level] + value)
-    errors = port_report(show, conn[3], source(args.panel.strip()), args.limit_ssh, status)
+    errors = port_report(show, conn[3], args.rules, args.limit_ssh, status)
     require(not errors, "防火墙复核失败，" + "，".join(errors))
     log("")
 
@@ -1371,9 +1535,26 @@ def ufw_prepare():
     require(status.startswith(("Status: active", "Status: inactive")), "无法确认 UFW 状态。")
     return status.startswith("Status: active")
 
-def ufw_plan(port, panel, active, limit_ssh=False):
-    require(port not in (443, 2222), "SSH 与业务端口冲突，请先检查实际监听端口。")
-    if Path("/proc/net/if_inet6").exists() and read(Path("/proc/net/if_inet6")):
+def added_destination(line):
+    # 只读取入站规则的目标端口，不将源 IP、源端口或注释里的数字当成端口。
+    words = shlex.split(line.split(" comment ",1)[0])
+    if len(words)<3 or words[1] not in ("allow","limit","deny","reject") or words[2]=="out":
+        return None
+    if "to" in words:
+        to = words.index("to")
+        if "port" not in words[to:]:
+            return "Anywhere" if words[to+1]=="any" else None
+        dest = words[words.index("port",to)+1]
+    else:
+        dest = words[-1]
+    if "proto" in words:
+        dest += "/" + words[words.index("proto")+1]
+    return dest
+
+def ufw_plan(port, rules, active, limit_ssh=False):
+    login = PortRule("tcp",port,port)
+    require(not any(r.overlaps(login) for r in rules), "业务端口与 SSH 冲突。")
+    if read(Path("/proc/net/if_inet6")):
         require(re.search(r'(?mi)^IPV6=["\x27]?yes', read(FW[0])),
                 "主机使用 IPv6 但 UFW 未管理 IPv6，请先检查 /etc/default/ufw。")
     lines = [s.strip() for s in cmd("ufw", "show", "added").splitlines()
@@ -1382,35 +1563,39 @@ def ufw_plan(port, panel, active, limit_ssh=False):
     if lines:
         log("检查到以下已有规则，请留意额外开放的端口和来源。")
         log("\n".join(lines))
-    for p, src in [(port, "any"), (443, "any"), (2222, panel)]:
-        allow = (["allow", f"{p}/tcp"] if src == "any"
-                 else ["allow", "from", src, "to", "any", "port", str(p), "proto", "tcp"])
-        exact = {"ufw " + " ".join(allow), f"ufw allow proto tcp from {src} to any port {p}"}
-        related = [line for line in lines if re.search(rf"(?<![\d.]){p}(?![\d.])", line)
-                   and not re.search(r"/udp\b|proto udp\b", line)]
-        if p == port and limit_ssh:
-            # 对已有的自定义来源限制保持原样，不能扩大到全部来源。
-            if any(line == f"ufw limit {p}/tcp" for line in related):
+    added = [(line,added_destination(line)) for line in lines]
+
+    def equivalents(r):
+        return {"ufw " + " ".join(r.allow()),
+                f"ufw allow proto {r.proto} from {r.origin} to any port {r.span(':')}",
+                f"ufw allow from {r.origin} to any port {r.span(':')} proto {r.proto}"}
+
+    for rule in (login,*rules):
+        related = [line for line,dest in added if dest and overlaps_target(dest,rule)]
+        if rule==login and limit_ssh:
+            if f"ufw limit {port}/tcp" in related:
                 log("保留已有 SSH 限频规则，请确认它的优先级。")
                 continue
             if related:
-                if related == [f"ufw allow {p}/tcp"]:
-                    commands.extend([["insert", "1", "limit", f"{p}/tcp"],
-                                     ["--force", "delete", "allow", f"{p}/tcp"]])
+                if related == [f"ufw allow {port}/tcp"]:
+                    commands.extend([["insert","1","limit",login.target()],
+                                     ["--force","delete","allow",login.target()]])
                     continue
                 raise RuntimeError("SSH 已有自定义规则，不能安全自动替换。若需保留现有策略，请用 --no-limit-ssh。")
-            commands.append(["limit", f"{p}/tcp"])
+            commands.append(["limit",login.target()])
             continue
-        if any(line in exact for line in related):
-            if p == 2222 and panel != "any":
-                require(all(line in exact for line in related), "已有其他 2222 规则，请先核对。")
+        if rule.origin != "any":
+            acceptable = set().union(*(equivalents(r) for r in rules if r[:3]==rule[:3]))
+            require(all(line in acceptable for line in related),
+                    f"{rule.label()} 已有其他来源或自定义规则，无法保证访问范围，未覆盖。")
+        if equivalents(rule).intersection(related):
             continue
-        if related:
-            if p == port and active:
+        if related and rule.origin=="any":
+            if rule==login and active:
                 log("保留现有 SSH 端口访问限制，不扩大来源。")
                 continue
-            raise RuntimeError(f"检测到端口 {p} 的自定义规则，不自动覆盖。")
-        commands.append(allow)
+            raise RuntimeError(f"{rule.label()} 与已有规则重叠，不自动扩大访问范围。")
+        commands.append(rule.allow())
     if not re.search(r'(?m)^DEFAULT_INPUT_POLICY=["\x27]?DROP\b', read(FW[0])):
         commands.append(["default", "deny", "incoming"])
     if re.search(r'(?m)^DEFAULT_OUTPUT_POLICY=["\x27]?(DROP|REJECT)\b', read(FW[0])):
@@ -1501,8 +1686,8 @@ def recover(d):
             log("注意：自动恢复未完成，已保留临时备份", d)
         raise
 
-def start(args, conn, active, panel):
-    fw = ufw_plan(conn[3], panel, active, getattr(args, "limit_ssh", False))
+def start(args, conn, active, rules):
+    fw = ufw_plan(conn[3], rules, active, getattr(args, "limit_ssh", False))
     before = values()
     ram, free = machine()
     alg = netval("net.ipv4.tcp_available_congestion_control").split()
@@ -2271,7 +2456,7 @@ def komari_start(plan, update):
     log("提示：请在 Komari 面板查看节点在线状态和流量。")
 
 
-def apply_config(args,conn,panel):
+def apply_config(args,conn):
     global PHASE
     require(not read(PENDING), "存在未恢复的初始化，请先运行 rollback。")
     require(not reboot_pending(), "系统已有重启或关机计划，暂不修改配置。")
@@ -2279,7 +2464,7 @@ def apply_config(args,conn,panel):
     installing_ufw = not shutil.which("ufw")
     ensure_swap()
     active=ufw_prepare()
-    d=start(args,conn,active,panel)
+    d=start(args,conn,active,args.rules)
     q = {}
     try:
         if installing_ufw:
@@ -2329,11 +2514,11 @@ def apply_config(args,conn,panel):
     finish_reboot(args)
 
 HELP_DETAILS = """主机与状态
-    · 主机名示例  --hostname HK-EDGE-01  仅 check 和 apply 可用。系统名转为小写。
+    · 主机名示例  --hostname HK-EDGE-01  适用于 setup、check 和 apply。系统名转为小写。
     · 首次自动发现时，面板按输入大小写显示 Auto-HK-EDGE-01。复用 Token 不改面板名。
     · 省略 --hostname 保留系统名。单独运行 komari 时自动发现使用当前主机名。
     · 重装系统后同名不会复用旧节点。要接回旧节点，用 --komari-token-file - 输入原 Token。
-    · status 不探测 RTT，不联系面板，不改系统。可加 --panel IP 或网段核对 2222。
+    · status 只查本机，默认根据 UFW 实际放行规则检查监听。可传和 apply 相同的端口参数核对目标。
     · 默认核对 SSH 限频。如使用自定义 SSH 策略，status 可加 --no-limit-ssh。
     · 检查本机监听和 UFW，未部署业务仅提醒。公网连通性以外部实测为准。
 
@@ -2354,7 +2539,10 @@ HELP_DETAILS = """主机与状态
 
 登录与防火墙
     · UFW 使用当前 SSH 端口，已有规则可能放行其他端口。
-    · 示例  --panel 203.0.113.5  仅允许这个面板出口访问 2222。
+    · TCP 回车采用 443，UDP 回车不新增。输入 none 不新增对应协议的公网放行，保留已有规则。
+    · 例如 --tcp 443,8443,8000-8010 --udp none。范围包含当前 SSH 端口时会单独排除该 TCP 端口。
+    · 用 --allow-from 8443/tcp=203.0.113.5 限制访问，可重复。该端口不能同时出现在公网列表。
+    · 若只允许特定来源访问 443，请显式指定 --tcp none --allow-from 443/tcp=203.0.113.5。
     · 同步 UFW 中冲突的 Ping 开关，保留 ICMP 错误报文。
 
 Swap 与维护
@@ -2377,7 +2565,7 @@ Swap 与维护
     · --no-security-updates 只跳过自动更新配置，不改变 APT 任务的屏蔽状态。
 
 Komari Agent（可选）
-    · 仅支持 HTTPS 根地址，允许非标准端口。--panel 仍只控制 Remnawave 的 2222。
+    · 仅支持 HTTPS 根地址，允许非标准端口。探针不新增入站端口。
     · check --komari URL 只预览探针配置，不读 Token、不下载、不连接面板。
     · --komari-auto 首次输入自动发现密钥。--komari-ad-key-file 路径也可单独启用自动发现。
     · 注册名为 Auto-主机名。仅首次注册用 AD Key，脚本不会保存它，也不会删除用户的输入文件。
@@ -2406,12 +2594,12 @@ Komari Agent（可选）
 
 def parser():
     p = argparse.ArgumentParser(
-        usage="%(prog)s [check | status | apply | rollback | komari URL] [选项]",
+        usage="%(prog)s [setup | check | status | apply | rollback | komari URL] [选项]",
         description=__doc__, epilog=HELP_DETAILS, formatter_class=argparse.RawDescriptionHelpFormatter,
         add_help=False)
     p._positionals.title = "操作"
-    p.add_argument("action", choices=["check", "status", "apply", "rollback", "komari"], nargs="?",
-                   default="check", help="默认 check。status 查看现状，apply 执行初始化，rollback 恢复未完成的变更")
+    p.add_argument("action", choices=["setup", "check", "status", "apply", "rollback", "komari"], nargs="?",
+                   default="check", help="默认 check。setup 交互配置，status 查看现状，apply 执行初始化，rollback 恢复未完成的变更")
     p.add_argument("agent_url", metavar="URL", nargs="?", help="仅 komari 操作使用，指定面板 HTTPS 地址")
     p._optionals.title = "帮助"
     p.add_argument("-h", "--help", action="help", help="显示使用说明并退出")
@@ -2419,14 +2607,17 @@ def parser():
     host = p.add_argument_group("主机名称")
     host.add_argument("--hostname", type=hostname_arg, metavar="名称", help="设置系统主机名，并用于 Komari 首次自动发现")
     net = p.add_argument_group("带宽与内存")
-    net.add_argument("--mbps", type=int, default=500, metavar="Mbps", help="套餐带宽，默认 500")
+    net.add_argument("--mbps", type=bandwidth, default=None, metavar="Mbps", help="套餐带宽，默认 500")
     net.add_argument("--rtt", type=parse_rtt, metavar="模式或毫秒", help="auto（默认）、tcp、ping 或整数毫秒数")
     net.add_argument("--swappiness", type=int, choices=range(201), metavar="0..200",
                      help="覆盖根据 Swap 类型计算的建议值")
     net.add_argument("--fix-buffers", action="store_true", help="修正旧模板中 16 MiB 的 TCP 初始值")
 
     fw = p.add_argument_group("SSH 与防火墙")
-    fw.add_argument("--panel", default=None, metavar="IP/CIDR", help="2222 端口允许的来源，默认 any")
+    fw.add_argument("--tcp", type=parse_ports, metavar="端口", help="公网 TCP，默认 443。none 不新增，支持 443,8000-8010")
+    fw.add_argument("--udp", type=parse_ports, metavar="端口", help="公网 UDP，默认 none 不新增，支持 443,5000-5010")
+    fw.add_argument("--allow-from", type=parse_restricted, action="append", default=[], metavar="端口/协议=IP或网段",
+                    help="仅向指定来源放行，可重复。例如 8443/tcp=203.0.113.5")
     fw.add_argument("--limit-ssh", action=argparse.BooleanOptionalAction, default=True,
                     help="对 SSH 端口限频，默认开启")
     ping = fw.add_mutually_exclusive_group()
@@ -2469,19 +2660,29 @@ def main():
         return
     args = p.parse_args()
     require(sys.platform == "linux" and os.geteuid() == 0, "请在 Linux 服务器上用 root 运行。")
+    args.guided = args.action == "setup"
+    specified_ports = args.tcp is not None or args.udp is not None or bool(args.allow_from)
+    if specified_ports and args.action in ("komari","rollback"):
+        p.error("端口参数仅用于 setup、check、apply 或 status。")
+    if args.guided:
+        PHASE = "交互配置"
+        if args.agent_url:
+            p.error("setup 请用 --komari 指定面板地址。")
+        setup_questions(args, connection())
+        args.action = "apply"
+    if args.mbps is None:
+        args.mbps = 500
     if args.hostname and args.action not in ("check","apply"):
-        p.error("--hostname 仅用于 check 或 apply。")
+        p.error("--hostname 仅用于 setup、check 或 apply。")
     if args.action == "status":
         PHASE = "只读状态检查"
         if args.agent_url or args.komari or args.komari_auto or any(v is not None for v in
                 (args.komari_ad_key_file, args.komari_token_file, args.komari_nic)):
             p.error("status 只检查本机，不接收探针配置。")
-        result = system_status(source(args.panel.strip()) if args.panel is not None else None, args.limit_ssh)
+        result = system_status(args if specified_ports else None, args.limit_ssh)
         if result:
             raise SystemExit(result)
         return
-    if args.panel is None:
-        args.panel = "any"
     if args.komari_auto and args.komari_token_file is not None:
         p.error("自动注册和手动指定节点 Token 不能同时使用。")
     if args.action == "komari":
@@ -2506,8 +2707,8 @@ def main():
             restore(d)
         return
     if args.action != "komari":
-        panel = source(args.panel.strip())
         conn = connection()
+        args.rules = port_plan(args, conn[3] if conn else None)
         require(1 <= args.mbps <= 100000, "带宽超出范围。")
     if args.action in ("apply", "komari"):
         BASE.mkdir(exist_ok=True, mode=0o700)
@@ -2533,12 +2734,9 @@ def main():
     describe(conn, args.mbps, args.rtt, args)
     if conn:
         field("SSH",f"{conn[3]}/TCP  " + ("限制新连接频率" if args.limit_ssh else "不新增限频规则"))
-    field("节点业务","443/TCP  所有来源")
-    field("面板管理",f"2222/TCP  {panel if panel!='any' else '所有来源'}")
+    print_ports(args.rules)
     field("软件维护"," / ".join(label for label, enabled in [
         ("单次升级",args.upgrade),("自动安全更新",args.security_updates),("清理无用依赖和 APT 缓存",args.cleanup)] if enabled) or "跳过")
-    if panel == "any":
-        log("注意：2222/TCP 将对公网开放，请确保节点 API 已启用认证。")
     if args.action == "check":
         if args.komari:
             komari_plan(args, preview=True)
@@ -2550,7 +2748,7 @@ def main():
     require(SELF.is_file() and SELF.stat().st_uid == 0 and not SELF.stat().st_mode & 0o022,
             "请将脚本放到 /root 并确保归 root 所有，且其他用户不可写。")
     step(2, "核对 SSH 密钥与监听端口")
-    require(conn and conn[3] not in (443, 2222), "需要独立的 SSH 端口，不能与 443 或 2222 冲突。")
+    require(conn, "请用 root 密钥直接 SSH 登录，未检测到当前 SSH 端口。")
     preflight(conn)
     log(f"✓ SSH 正在监听 {conn[3]}/TCP，root 公钥登录和配置语法检查通过。")
     with lock():
@@ -2558,7 +2756,20 @@ def main():
             PHASE = "检查 Komari 配置"
             log("\n[准备 Komari · 通过基础检查后才会安装]")
             args.komari_plan = komari_plan(args)
-        apply_config(args,conn,panel)
+        if args.guided:
+            PHASE = "确认初始化"
+            log("\n[最后确认]")
+            field("主机名", args.hostname.lower() if args.hostname else os.uname().nodename)
+            field("带宽", f"{args.mbps} Mbps")
+            field("SSH", f"{conn[3]}/TCP，禁止 root 密码登录" + ("，限制新连接频率" if args.limit_ssh else ""))
+            field("UFW", "默认拒绝入站，保留已有规则")
+            print_ports(args.rules)
+            field("Komari 探针", args.komari or "跳过")
+            field("自动重启", "本次跳过" if args.no_reboot else "仅系统要求时，成功后延迟 60 秒")
+            if not ask("确认执行初始化？[Y/n]", True, yes_no):
+                log("已取消，未应用配置，未安排重启。")
+                return
+        apply_config(args,conn)
 
 if __name__ == "__main__":
     try:
