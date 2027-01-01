@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""服务器初始化 1.4
+"""服务器初始化 1.5
 Debian 12 / 13 · Ubuntu 22.04 / 24.04 · systemd + OpenSSH
 
 常用命令
     python3 server-setup.py setup              # 交互引导，预览后确认
     python3 server-setup.py status             # 只读查看当前状态
     python3 server-setup.py check              # 只读预览
-    python3 server-setup.py apply              # 500 Mbps
+    python3 server-setup.py apply              # 500 Mbps，不安装 Docker 或 Node
+    python3 server-setup.py apply --node       # 部署或复用 Node，等待业务流量
     python3 server-setup.py apply --mbps 300   # 300 Mbps
     python3 server-setup.py apply --rtt ping   # 跳过 443，直接 Ping
     python3 server-setup.py apply --rtt 50     # 手动设为 50 ms
@@ -27,7 +28,7 @@ Komari 探针（可选）
 默认行为
     · 启用 BBR + fq，保留已有自定义队列。
     · 禁止 root 密码登录，限制 SSH 连接频率，关闭 Ping 应答。
-    · 默认新增 TCP 443，UDP 不新增。--tcp none 可跳过 443，已有规则不会删除。
+    · 默认 TCP 443，部署或识别到运行中的 Node 时另加 2222。--tcp none 不新增公网 TCP，已有规则不会删除。
     · 检查 Swap，升级软件，解除 APT 更新任务屏蔽并启用安全更新，清理无用依赖。
     · 检查时间和磁盘，限制 journald 日志。只有指定 --hostname 才改主机名。
     · 最终检查通过后删除临时备份。仅在系统要求时延迟 60 秒重启。
@@ -351,10 +352,69 @@ PING_AUTO_MIN_MS = 10
 RTT_ROUNDS = 5
 RTT_MAX_IDLE_MS = 30000
 
-def tcp443_samples(rows):
+def traffic_batch(port):
+    rows = cmd("ss","-HntOi","state","established",f"( sport = :{port} )",timeout=4)
+    return dict(tcp_samples(rows,port))
+
+def wait_rtt(args):
+    global PHASE
+    PHASE="等待业务流量与测量 RTT"
+    mode, port, seconds = args.rtt_mode, args.rtt_port, args.wait_traffic
+    if mode not in (None,"tcp","auto") or not seconds:
+        return select_rtt(mode,port)
+    import select
+    log(f"\n[等待业务流量 · TCP {port}]")
+    if args.node:
+        log("请在面板确认节点在线并关联入站，然后让客户端选中此节点，打开网页或下载文件。")
+    log("当前仅检查本机活跃的公网对端连接。已有防火墙和商家安全组仍可能影响连接。")
+    while True:
+        log(f"最长等待 {seconds} 秒，发现流量后立即采样。" +
+            ("回车提前选择其他方式。" if args.guided else ""))
+        end=time.monotonic()+seconds
+        while True:
+            try:
+                first=traffic_batch(port)
+            except (RuntimeError,OSError,subprocess.TimeoutExpired):
+                log("读取连接失败，将按原模式重试。")
+                return select_rtt(mode,port)
+            if first:
+                log(f"✓ 发现 {len(first)} 条有效连接。")
+                return select_rtt(mode,port,first)
+            remaining=end-time.monotonic()
+            if remaining<=0:
+                break
+            if args.guided:
+                if select.select([sys.stdin],[],[],min(2,remaining))[0]:
+                    require(sys.stdin.readline(),"终端输入中断，已停止。")
+                    break
+            else:
+                time.sleep(min(2,remaining))
+        if not args.guided:
+            log("等待结束，按指定模式继续采样。")
+            return select_rtt(mode,port)
+        choice=ask("未检测到有效流量。1 继续等待  2 Ping  3 手动填写 RTT  4 保留缓冲区上限 [1]",
+                   "1",lambda x: x if x in ("1","2","3","4") else invalid_choice())
+        if choice=="2":
+            return select_rtt("ping",port)
+        if choice=="3":
+            value=ask("RTT 毫秒数（1–2000，回车返回等待）",None,manual_ms)
+            if value is not None:
+                return select_rtt(value,port)
+        if choice=="4":
+            return None
+
+def invalid_choice():
+    raise ValueError("请选择 1 至 4。")
+
+def manual_ms(text):
+    value=parse_rtt(text)
+    require(isinstance(value,int),"请填写整数毫秒数。")
+    return value
+
+def tcp_samples(rows,port=443):
     # -O 保证每个套接字占一行。精确匹配 rtt，避免混入 minrtt、rcv_rtt 和 rttvar。
     for line in rows.splitlines():
-        endpoints = re.search(r"(?:^|\s)(\S+:443)\s+(\S+):(\d+)(?=\s|$)", line)
+        endpoints = re.search(rf"(?:^|\s)(\S+:{port})\s+(\S+):(\d+)(?=\s|$)", line)
         rtt = re.search(r"(?:^|\s)rtt:(\d+(?:\.\d+)?)/\d+(?:\.\d+)?(?=\s|$)", line)
         if not endpoints or not rtt:
             continue
@@ -376,19 +436,18 @@ def tcp443_samples(rows):
         if 0 < value <= 2000:
             yield endpoints.groups(), value
 
-def tcp443_rtt():
-    log(f"正在读取 TCP 443 活跃连接的往返延迟，共 {RTT_ROUNDS} 轮 …")
+def tcp_rtt(port=443, first=None):
+    log(f"正在读取 TCP {port} 活跃连接的往返延迟，共 {RTT_ROUNDS} 轮 …")
     samples = {}
     for i in range(1, RTT_ROUNDS + 1):
         try:
-            rows = cmd("ss", "-HntOi", "state", "established", "( sport = :443 )", timeout=4)
+            batch = first if i==1 and first else traffic_batch(port)
         except FileNotFoundError:
             log("注意：找不到 ss，请检查 iproute2。")
             break
         except (RuntimeError, OSError, subprocess.TimeoutExpired):
             log(f"  第 {i}/{RTT_ROUNDS} 轮  读取连接失败，跳过本轮。")
         else:
-            batch = dict(tcp443_samples(rows))
             for socket, value in batch.items():
                 samples.setdefault(socket, []).append(value)
             info = (f"{len(batch)} 条有效连接，中位数 {median(batch.values()):.2f} ms"
@@ -408,7 +467,7 @@ def tcp443_rtt():
         accepted = [v for v in values if abs(v - center) <= radius]
     middle = median(accepted)
     chosen = max(1, math.ceil(round(middle, 6)))
-    log(f"TCP 443 共 {len(values)} 条不同连接，排除 {len(values)-len(accepted)} 条离群值，"
+    log(f"TCP {port} 共 {len(values)} 条不同连接，排除 {len(values)-len(accepted)} 条离群值，"
         f"中位数 {middle:g} ms，采用 RTT {chosen} ms。")
     if len(accepted) < 3:
         log("提示：有效连接少于 3 条，结果仅代表当前少量连接。")
@@ -462,22 +521,22 @@ def parse_rtt(value):
         return int(mode)
     raise argparse.ArgumentTypeError("请填写 auto、tcp、ping 或 1 至 2000 的整数毫秒数。")
 
-def select_rtt(manual=None):
+def select_rtt(manual=None, port=443, first=None):
     # --no-ping 只控制本机的入站 Echo 应答，不参与出站 RTT 探测决策。
     if isinstance(manual, int):
         require(1 <= manual <= 2000, "RTT 需在 1 至 2000 ms 之间。")
-        log(f"已指定 RTT {manual} ms，跳过 443 采样和 Ping 探测。")
+        log(f"已指定 RTT {manual} ms，跳过 {port} 采样和 Ping 探测。")
         return manual
     require(manual in (None, "auto", "tcp", "ping"), "不支持的 RTT 模式。")
     automatic = manual in (None, "auto")
     if manual != "ping":
-        value = tcp443_rtt()
+        value = tcp_rtt(port,first)
         if value is not None:
             return value
         if automatic:
-            log(f"未取得 TCP 443 业务 RTT，自动改用 Ping {PING_TARGET}。")
+            log(f"未取得 TCP {port} 业务 RTT，自动改用 Ping {PING_TARGET}。")
     else:
-        log("已指定 Ping 探测，跳过 TCP 443 采样。")
+        log(f"已指定 Ping 探测，跳过 TCP {port} 采样。")
     if manual != "tcp":
         value = ping_rtt(automatic=automatic)
         if value is not None:
@@ -625,9 +684,16 @@ def parse_restricted(value):
         raise argparse.ArgumentTypeError(str(e)) from None
     return PortRule(m[2].lower(),lo,hi,addr)
 
+def default_tcp(args):
+    ports=[(443,443)]
+    if getattr(args,"node_default",False) and not any(
+            r.proto=="tcp" and r.first<=NODE_PORT<=r.last for r in args.allow_from):
+        ports.append((NODE_PORT,NODE_PORT))
+    return tuple(ports)
+
 def port_plan(args, ssh=None):
     rules = []
-    for proto, spans in (("tcp", args.tcp if args.tcp is not None else ((443,443),)),
+    for proto, spans in (("tcp", args.tcp if args.tcp is not None else default_tcp(args)),
                          ("udp", args.udp or ())):
         for lo, hi in spans:
             if proto == "tcp" and ssh and lo <= ssh <= hi:
@@ -685,7 +751,7 @@ def bandwidth(value):
 def setup_questions(args, conn):
     require(sys.stdin.isatty(), "setup 需要交互终端。自动执行请使用 apply 和命令行参数。")
     require(conn, "请用 root 密钥直接 SSH 登录服务器再运行 setup。")
-    log("[服务器初始化 1.4 · 回车采用方括号内的默认值]")
+    log("[服务器初始化 1.5 · 回车采用方括号内的默认值]")
     field("当前主机名", os.uname().nodename)
     if not args.hostname:
         args.hostname = ask("主机名 [保持不变]", None, hostname_arg)
@@ -693,14 +759,17 @@ def setup_questions(args, conn):
         args.mbps = ask("套餐带宽 Mbps [500]", 500, bandwidth)
     if args.rtt is None:
         args.rtt = ask("RTT [自动检测]  可填整数毫秒数、tcp 或 ping", "auto", parse_rtt)
+    if args.docker is None:
+        args.docker = ask("准备 Docker 和 Compose？[Y/n]  已安装则复用",True,yes_no)
+    if args.docker and args.node is None:
+        args.node = ask("部署或复用 Remnawave Node？[Y/n]  管理端口 2222/TCP",True,yes_no)
+    args.node_default = args.node or (args.node is None and args.detected_node)
     log("\n[防火墙 · 公网端口，保留已有放行规则]")
     field("SSH 端口", f"{conn[3]}/TCP（自动识别，单独管理）")
     if args.tcp is None:
-        if conn[3] == 443:
-            args.tcp = ask("放行 TCP 端口 [无]  443 已用于 SSH，回车或 none 不新增。例 8443,9000-9010", (), parse_ports)
-        else:
-            args.tcp = ask("放行 TCP 端口 [443]  回车放行 443，none 不新增。例 443,2222,8000-8010",
-                           ((443,443),), parse_ports)
+        ports = ",".join(str(lo) for lo,_ in default_tcp(args) if lo!=conn[3])
+        hint = "回车采用默认值，none 不新增" if ports else "回车或 none 不新增"
+        args.tcp = ask(f"放行 TCP 端口 [{ports or '无'}]  {hint}。例 443,2222,8000-8010",None,parse_ports)
     if args.udp is None:
         args.udp = ask("放行 UDP 端口 [无]  回车或 none 不新增。例 443,5000-5010", (), parse_ports)
     log("\n[可选探针]")
@@ -1093,17 +1162,223 @@ def apt_preflight(args):
     global PHASE
     PHASE = "检查软件包与磁盘空间"
     host_plan(args)
-    if not (args.upgrade or args.cleanup or args.security_updates or not shutil.which("ufw")):
+    if not (args.upgrade or args.cleanup or args.security_updates or getattr(args,"docker",False) or not shutil.which("ufw")):
         return
     issues = [f"{path} {problem}" for path, _, problem in filesystems() if problem]
     require(not issues, "为避免软件包安装中断，已停止。" + "，".join(issues))
     audit = cmd("dpkg","--audit", timeout=60)
     require(not audit, "发现未完成的软件包操作，请先检查 dpkg --audit。\n" + audit[:400])
 
+NODE_DIR = Path("/opt/remnanode")
+NODE_PORT = 2222
+NODE_COMPOSE = """services:
+  remnanode:
+    container_name: remnanode
+    hostname: remnanode
+    image: remnawave/node:latest
+    network_mode: host
+    restart: always
+    cap_add:
+      - NET_ADMIN
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    environment:
+      - NODE_PORT=2222
+      - SECRET_KEY=${SECRET_KEY:?SECRET_KEY required}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+"""
+
+def local_docker(*args, timeout=15, optional=False):
+    # 只操作本机。宿主机的同名变量不能覆盖 .env，Docker 错误也不能回显密钥。
+    command = ["docker","--host","unix:///var/run/docker.sock",*map(str,args)]
+    env = {k:v for k,v in os.environ.items() if k!="SECRET_KEY" and not k.startswith(("COMPOSE_","DOCKER_"))}
+    try:
+        p = subprocess.run(command,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL,text=True,errors="replace",timeout=timeout)
+    except (OSError,subprocess.TimeoutExpired):
+        if optional:
+            return None
+        raise RuntimeError("本机 Docker 命令无法运行或超时，请检查服务和网络。") from None
+    if p.returncode:
+        if optional:
+            return None
+        raise RuntimeError(f"Docker {args[0]} 失败（退出码 {p.returncode}）。请核对本机服务、配置及镜像下载。")
+    return p.stdout.strip()
+
+def docker_active():
+    return bool(shutil.which("docker") and
+                cmd("systemctl","is-active","docker.service",optional=True)=="active")
+
+def node_state():
+    # 只取容器状态、镜像、网络类型、管理端口，不输出其余环境。
+    names = local_docker("container","ls","-a","--filter","name=^/remnanode$","--format","{{.Names}}")
+    if "remnanode" not in names.splitlines():
+        return None
+    info = local_docker("container","inspect","--format",
+          '{{.State.Status}} {{.Config.Image}} {{.HostConfig.NetworkMode}} '
+          '{{range .Config.Env}}{{if eq (index (split . "=") 0) "NODE_PORT"}}{{.}}{{end}}{{end}}',
+          "remnanode").split()
+    if (len(info)!=4 or not re.fullmatch(r"(?:(?:docker\.io|index\.docker\.io)/)?remnawave/node(?::[^ ]+|@[^ ]+)?",info[1])
+            or info[2]!="host" or info[3]!=f"NODE_PORT={NODE_PORT}"):
+        return "external"
+    return info[0]
+
+def node_files():
+    # 未托管的项目只能复用正在运行的容器，不自动执行用户自定义的 Compose。
+    if not os.path.lexists(NODE_DIR):
+        return "new"
+    require(NODE_DIR.is_dir() and not NODE_DIR.is_symlink() and NODE_DIR.stat().st_uid == 0
+            and not NODE_DIR.stat().st_mode & 0o022, "Node 目录权限或类型异常，未修改。")
+    if not any(NODE_DIR.iterdir()):
+        return "new"
+    compose, env = NODE_DIR/"docker-compose.yml", NODE_DIR/".env"
+    for path in (compose,env):
+        if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o022:
+            return "external"
+    if compose.read_bytes()!=NODE_COMPOSE.encode():
+        return "external"
+    require(not env.stat().st_mode & 0o077 and env.stat().st_size <= 65536
+            and re.fullmatch(rb"SECRET_KEY='[A-Za-z0-9._~+/=-]+'\n?",env.read_bytes()),
+            "已有 .env 内容或权限异常，请在本机核对并设置为 600，未覆盖。")
+    return "saved"
+
+def node_key(src):
+    import stat
+    if src and src!="-":
+        with os.fdopen(os.open(src,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as f:
+            st=os.fstat(f.fileno())
+            require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o077
+                    and st.st_size<=65536,"Node 密钥文件须为 root 私有普通文件，建议权限 600。")
+            raw=f.read(65537)
+            require(raw.isascii(),"密钥应是单行 ASCII 文本。")
+            value=raw.decode()
+    elif src=="-" and not sys.stdin.isatty():
+        value=sys.stdin.readline(65537)
+    else:
+        import getpass
+        import warnings
+        require(sys.stdin.isatty(),"首次部署需要终端隐藏输入 SECRET_KEY，或使用 --node-key-file - 从标准输入读取。")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error",getpass.GetPassWarning)
+            value=getpass.getpass("  粘贴 Node SECRET_KEY（不回显）  ")
+    value=value.strip()
+    if value.startswith("SECRET_KEY="):
+        value=value[len("SECRET_KEY="):].strip()
+    if len(value)>=2 and value[0]==value[-1] and value[0] in ("'",'"'):
+        value=value[1:-1]
+    require(re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,65500}",value),
+            "SECRET_KEY 为空或格式不正确，请只粘贴面板提供的单行密钥。")
+    return value
+
+def prepare_node(args):
+    # 在锁内、确认前收集密钥。已存在的同名容器不因重跑而被重建。
+    state = node_state() if docker_active() else None
+    require(state!="external","同名容器的镜像、网络类型或管理端口与模板不一致，已保留。可用 --no-node 跳过。")
+    if state=="running":
+        log("✓ 本机 remnanode 正在运行，保留原配置和镜像。")
+        return None
+    files = node_files()
+    require(files!="external","已有自定义 Node 配置，未覆盖。请先自行启动原容器或用 --no-node 跳过。")
+    if state:
+        require(files=="saved" and state in ("exited","created"),"已有容器状态异常或非本脚本管理，未自动重启。")
+    if files=="saved":
+        log("✓ 复用已有 Node 配置和 .env，不重新输入密钥。")
+        return None
+    return node_key(args.node_key_file)
+
+def ensure_docker():
+    global PHASE
+    PHASE="Docker 与 Compose"
+    log("\n[Docker Engine 与 Compose]")
+    if not shutil.which("docker"):
+        require(not shutil.which("dockerd") and not Path("/var/run/docker.sock").exists(),
+                "已有 Docker 服务但缺少命令行工具，请先检查原安装。")
+        require(shutil.which("curl"), "安装 Docker 需要 curl。")
+        log("正在下载 Docker 官方安装脚本并安装，可能需要几分钟 …")
+        with tempfile.TemporaryDirectory(dir=BASE) as tmp:
+            installer = Path(tmp)/"get-docker.sh"
+            cmd("curl","-q","-fsSL","--proto","=https","--proto-redir","=https","--retry","2",
+                "--connect-timeout","10","--max-time","60","-o",installer,"https://get.docker.com",timeout=210)
+            require(installer.is_file() and installer.stat().st_size>0,"Docker 安装脚本下载为空。")
+            cmd("sh",installer,timeout=1200)
+        require(shutil.which("docker"),"安装后未找到 docker 命令。")
+    else:
+        log("✓ Docker 已安装，跳过官方安装脚本。")
+    if not docker_active() or cmd("systemctl","is-enabled","docker.service",optional=True)!="enabled":
+        cmd("systemctl","enable","--now","docker.service",timeout=120)
+    field("Docker Engine",local_docker("version","--format","{{.Server.Version}}"))
+    if not local_docker("compose","version","--short",optional=True):
+        log("正在补装 Compose 插件 …")
+        packages("-o","APT::Update::Error-Mode=any","update")
+        for pkg in ("docker-compose-plugin","docker-compose-v2"):
+            if re.search(r"(?m)^\s*Candidate:\s+(?!\(none\))\S+",cmd("apt-cache","policy",pkg,optional=True)):
+                packages("-y","--no-remove","install",pkg)
+                break
+        else:
+            raise RuntimeError("现有软件源未提供 Compose 插件，已保留原 Docker。请检查安装源。")
+    field("Docker Compose",local_docker("compose","version","--short"))
+
+def save_node(key):
+    require(key and node_files()=="new","未获得新节点密钥或 Node 目录已变化，未写入。")
+    # 在同一文件系统内写好两份文件后再发布目录，不覆盖非空项目。
+    NODE_DIR.parent.mkdir(exist_ok=True,mode=0o755)
+    with tempfile.TemporaryDirectory(dir=NODE_DIR.parent) as tmp:
+        project=Path(tmp)/"remnanode"
+        project.mkdir(mode=0o700)
+        atomic(project/"docker-compose.yml",NODE_COMPOSE,0o600)
+        atomic(project/".env",f"SECRET_KEY='{key}'\n",0o600)
+        project.rename(NODE_DIR)
+
+def node_listening():
+    return bool(cmd("ss","-H","-lnt",f"sport = :{NODE_PORT}",timeout=5))
+
+def node_ready():
+    for i in range(20):
+        if node_state()=="running" and node_listening():
+            log(f"✓ remnanode 运行中，{NODE_PORT}/TCP 正在监听。面板是否在线请在面板确认。")
+            return
+        if i<19:
+            time.sleep(1)
+    raise RuntimeError("未确认 remnanode 运行且 2222/TCP 监听。请检查密钥、容器状态和端口占用。")
+
+def deploy_node(key):
+    global PHASE
+    PHASE="部署 Remnawave Node"
+    log("\n[Remnawave Node · /opt/remnanode/]")
+    state=node_state()
+    if state=="running":
+        log("✓ 保留运行中的容器，不拉取或重建。")
+    else:
+        require(state in (None,"exited","created"),"现有 remnanode 状态异常或配置不匹配，未接管。")
+        require(not node_listening(),"2222/TCP 已被其他程序占用，未启动 Node。")
+        files=node_files()
+        if files=="new" and not state:
+            save_node(key)
+        require(node_files()=="saved","已有 Node 项目与模板不匹配，请检查后重试。")
+        if state:
+            log("正在启动已有 remnanode …")
+            local_docker("container","start","remnanode",timeout=90)
+        else:
+            compose=("compose","--project-directory",NODE_DIR,"--env-file",NODE_DIR/".env",
+                     "-f",NODE_DIR/"docker-compose.yml","-p","remnanode")
+            local_docker(*compose,"config","--quiet")
+            log("正在准备镜像并启动 Node，已有镜像不更新 …")
+            if local_docker("image","inspect","--format","{{.Id}}","remnawave/node:latest",optional=True) is None:
+                local_docker("pull","remnawave/node:latest",timeout=900)
+            local_docker(*compose,"up","-d","--no-recreate","--pull","never","remnanode",timeout=180)
+    node_ready()
+
+
 def docker_info(report):
     unit = "docker.service"
     if not shutil.which("docker"):
-        report("Docker", "未安装，跳过", "skip")
+        report("Docker", "未安装", "skip")
         return
     # 避免通过 socket 意外启动已停止的服务，也不访问远程 Docker 上下文。
     if cmd("systemctl","is-active",unit,optional=True) != "active":
@@ -1411,7 +1686,10 @@ def describe(conn, mbps, rtt, args):
               f"  {getattr(args,'swap_reason','按设备类型')}")
     log("")
     log("[网络计划 · 当前 → 目标]")
-    field("带宽 / RTT", f"{mbps} Mbps / " + (f"{rtt} ms" if rtt is not None else "未采集到，保留缓冲区上限"))
+    if getattr(args,"defer_rtt",False):
+        field("带宽 / RTT", f"{mbps} Mbps / 稍后测量，再计算 TCP 缓冲区上限")
+    else:
+        field("带宽 / RTT", f"{mbps} Mbps / " + (f"{rtt} ms" if rtt is not None else "未采集到，保留缓冲区上限"))
     field("可用拥塞算法", " / ".join(algs))
     if eligible and not ready and before[CC] != "bbr":
         field("默认拥塞算法", f"{before[CC]} → 尝试启用 bbr（模块加载失败则保持）")
@@ -1419,6 +1697,8 @@ def describe(conn, mbps, rtt, args):
         print_change(CC, before[CC], plan.get(CC,before[CC]))
     queues(preview=True)
     for k in (RX,TX,AUTO,PING4,PING6):
+        if getattr(args,"defer_rtt",False) and k in (RX,TX):
+            continue
         if k in before:
             print_change(k,before[k],plan.get(k,before[k]))
     if min(ram // 48, free // 24) < 8:
@@ -1686,7 +1966,19 @@ def preview_ufw(args, conn, status):
         require(status.startswith(("Status: active","Status: inactive")), "无法确认 UFW 状态。")
     active = status.startswith("Status: active") if status is not None else None
     plan = read_ufw_plan(conn[3] if conn else None,args.rules,active,args.limit_ssh)
+    if (getattr(args,"node_default",False) and args.tcp is None
+            and PortRule("tcp",NODE_PORT,NODE_PORT) in args.rules
+            and any(c.startswith(f"{NODE_PORT}/TCP ") for c in plan.conflicts)):
+        log("提示：已有 2222/TCP 自定义规则，保留原访问范围，不新增公网放行。")
+        args.rules=tuple(r for r in args.rules if r!=PortRule("tcp",NODE_PORT,NODE_PORT))
+        plan=read_ufw_plan(conn[3] if conn else None,args.rules,active,args.limit_ssh)
     show_ufw_plan(plan)
+    if getattr(args,"node_default",False):
+        matched=[r for r in args.rules if r.proto=="tcp" and r.first<=NODE_PORT<=r.last]
+        if any(r.origin=="any" for r in matched):
+            log("注意：Node 管理端口 2222/TCP 将向所有来源放行。")
+        elif not matched:
+            log("注意：本次不新增 2222/TCP 放行，请确认现有规则允许面板连接。")
     if not conn:
         log("提示：未检测到 SSH 会话，暂不预估 SSH 规则。")
     args.ufw_preview = plan
@@ -2096,7 +2388,7 @@ def maintenance(args):
     if not (args.upgrade or args.security_updates or args.cleanup):
         log("跳过系统维护。按需启用 --upgrade、--security-updates、--cleanup。")
         return
-    log("提示：自动恢复范围不含软件包、自动更新设置和 Swap 文件。")
+    log("提示：自动恢复范围不含软件包、自动更新设置、Swap、Docker 和 Node。")
     if args.upgrade or args.security_updates:
         packages("-o","APT::Update::Error-Mode=any","update")
     if args.upgrade:
@@ -2558,13 +2850,24 @@ def komari_start(plan, update):
     log("提示：请在 Komari 面板查看节点在线状态和流量。")
 
 
-def apply_config(args,conn):
+def apply_config(args,conn,key=None):
     global PHASE
     require(not read(PENDING), "存在未恢复的初始化，请先运行 rollback。")
     require(not reboot_pending(), "系统已有重启或关机计划，暂不修改配置。")
     apt_preflight(args)
     installing_ufw = not shutil.which("ufw")
     ensure_swap()
+    if args.docker:
+        ensure_docker()
+    if args.node:
+        deploy_node(key)
+    if args.defer_rtt:
+        args.rtt=wait_rtt(args)
+        field("实际采用 RTT", f"{args.rtt} ms" if args.rtt else "无，保留 TCP 缓冲区上限")
+    if args.docker or args.defer_rtt:
+        require(not reboot_pending(),"系统已有重启或关机计划，停止后续操作。")
+        if args.docker:
+            apt_preflight(args)
     active=ufw_prepare()
     d=start(args,conn,active,args.rules)
     q = {}
@@ -2596,6 +2899,8 @@ def apply_config(args,conn):
                 tree=read_tree(q["dev"])
                 require(all(tree.get(slot,[None])[0]=="fq" for slot in q["changes"]),
                         "最终检查发现出口网卡队列发生变化。")
+        if args.node:
+            node_ready()
         host_settings(args)
     except BaseException:
         if d:
@@ -2630,7 +2935,7 @@ HELP_DETAILS = """主机与状态
 
 延迟来源（check 和 apply 通用）
     默认         采集 5 轮 TCP 443 连接，无有效样本才 Ping 223.5.5.5。
-    --rtt tcp    仅采集 443，适合直连且不希望主动探测的机器。
+    --rtt tcp    仅采集指定业务端口，适合直连且不希望主动探测的机器。
     --rtt ping   直接 Ping 5 次，按有效回复的中位数估算 RTT。
     --rtt 50     使用指定的整数毫秒数（1 至 2000），不探测。
 
@@ -2642,7 +2947,7 @@ HELP_DETAILS = """主机与状态
 登录与防火墙
     · setup、check 和 apply 均显示防火墙变更对比。按 UFW 规则统计，范围算一项，SSH 放行改限频算调整。
     · UFW 使用当前 SSH 端口，已有规则可能放行其他端口。
-    · TCP 回车采用 443，UDP 回车不新增。输入 none 不新增对应协议的公网放行，保留已有规则。
+    · TCP 回车采用 443，部署或识别 Node 时另加 2222，UDP 回车不新增。输入 none 不新增对应协议的公网放行，保留已有规则。
     · 例如 --tcp 443,8443,8000-8010 --udp none。范围包含当前 SSH 端口时会单独排除该 TCP 端口。
     · 用 --allow-from 8443/tcp=203.0.113.5 限制访问，可重复。该端口不能同时出现在公网列表。
     · 若只允许特定来源访问 443，请显式指定 --tcp none --allow-from 443/tcp=203.0.113.5。
@@ -2657,9 +2962,10 @@ Swap 与维护
     · 可用 inode 需至少 1%。APT 下载超时 15 秒，临时下载失败最多重试 3 次。
     · 默认升级软件、启用安全更新、清理无用依赖和 APT 下载缓存。升级可能重启服务。
     · journald 片段 90-log-limits.conf 设置磁盘 100 MiB、内存 30 MiB、保留 7 天。
-    · 仅检查时钟及 Docker 占用，不更换时间源、不修改容器或清理镜像。
+    · 只检查时间同步，不更换时间源。不会清理 Docker 镜像或更新已有 Node 镜像。
 
 配置文件（按需创建）
+    · 新建 Node 项目使用 /opt/remnanode/docker-compose.yml 和 .env（权限 600）。
     · SSH 的 00-00-root-login.conf 优先设置 root 登录策略，禁止密码，允许密钥。
     · 99-zz-network-tuning.conf 保存 TCP、队列、Ping 和 swappiness 等参数。
     · tcp-congestion.conf 指定开机加载的模块，如 tcp_bbr、sch_fq。
@@ -2690,7 +2996,7 @@ Komari Agent（可选）
     · 进度只在终端显示。/var/lib/system-maintenance/ 保存运行状态和临时备份。
     · 成功后删除本次备份，目录和并发锁文件保留。
     · 主机名与日志配置在最终复核后写入，写入失败时单独尝试恢复。
-    · 失败时尝试恢复网络、SSH 和 UFW。保留 Swap、软件和已加载模块。
+    · 失败时尝试恢复网络、SSH 和 UFW。保留 Swap、Docker、Node、软件和已加载模块。
     · 只有中断或自动恢复失败且仍有备份时，才可执行以下命令
       python3 server-setup.py rollback
 """
@@ -2716,8 +3022,15 @@ def parser():
                      help="覆盖根据 Swap 类型计算的建议值")
     net.add_argument("--fix-buffers", action="store_true", help="修正旧模板中 16 MiB 的 TCP 初始值")
 
+    net.add_argument("--rtt-port",type=int,metavar="端口",help="采样业务 TCP 端口，默认 443，不修改 UFW 列表")
+    net.add_argument("--wait-traffic",type=int,metavar="秒",help="采样前等待 0–3600 秒，部署 Node 默认 300，其余默认 0")
+    node=p.add_argument_group("Docker 与 Remnawave Node")
+    node.add_argument("--docker",action=argparse.BooleanOptionalAction,help="准备本机 Docker Engine 与 Compose")
+    node.add_argument("--node",action=argparse.BooleanOptionalAction,help="部署或复用 Node，包含 Docker，管理端口 2222/TCP")
+    node.add_argument("--node-key-file",metavar="文件",help="首次部署时读取 root 私有密钥文件，- 表示标准输入，隐含 --node")
+
     fw = p.add_argument_group("SSH 与防火墙")
-    fw.add_argument("--tcp", type=parse_ports, metavar="端口", help="公网 TCP，默认 443。none 不新增，支持 443,8000-8010")
+    fw.add_argument("--tcp", type=parse_ports, metavar="端口", help="公网 TCP，默认 443，Node 另加 2222。none 不新增，支持 443,8000-8010")
     fw.add_argument("--udp", type=parse_ports, metavar="端口", help="公网 UDP，默认 none 不新增，支持 443,5000-5010")
     fw.add_argument("--allow-from", type=parse_restricted, action="append", default=[], metavar="端口/协议=IP或网段",
                     help="仅向指定来源放行，可重复。例如 8443/tcp=203.0.113.5")
@@ -2764,6 +3077,33 @@ def main():
     args = p.parse_args()
     require(sys.platform == "linux" and os.geteuid() == 0, "请在 Linux 服务器上用 root 运行。")
     args.guided = args.action == "setup"
+    if args.action not in ("setup","apply","check") and any(x is not None for x in
+            (args.docker,args.node,args.node_key_file,args.wait_traffic,args.rtt_port)):
+        p.error("Docker、Node 和采样参数仅用于 setup、check 或 apply。")
+    if args.node_key_file is not None:
+        if not args.node_key_file or args.node is False:
+            p.error("--node-key-file 需有效路径且不能与 --no-node 同用。")
+        if args.node_key_file=="-" and "-" in (args.komari_token_file,args.komari_ad_key_file):
+            p.error("请只让一种凭据使用标准输入，另一种使用私有文件。")
+        args.node=True
+    if args.node:
+        if args.docker is False:
+            p.error("--node 需要 Docker，不能与 --no-docker 同用。")
+        args.docker=True
+    if args.wait_traffic is not None and not 0<=args.wait_traffic<=3600:
+        p.error("--wait-traffic 范围为 0–3600 秒。")
+    if args.rtt_port is None:
+        args.rtt_port=443
+    if not 1<=args.rtt_port<=65535:
+        p.error("--rtt-port 范围为 1–65535。")
+    args.detected_node=False
+    if args.action in ("setup","apply","check") and args.node is None and args.tcp is None and docker_active():
+        try:
+            args.detected_node=node_state()=="running"
+        except RuntimeError:
+            log("未能确认本机 Node 状态，按普通主机预览端口。")
+        if args.detected_node:
+            log("检测到本机 remnanode 正在运行，管理端口为 2222/TCP。")
     specified_ports = args.tcp is not None or args.udp is not None or bool(args.allow_from)
     if specified_ports and args.action in ("komari","rollback"):
         p.error("端口参数仅用于 setup、check、apply 或 status。")
@@ -2811,6 +3151,10 @@ def main():
         return
     if args.action != "komari":
         conn = connection()
+        args.node_default = args.node or (args.node is None and args.detected_node)
+        if args.wait_traffic is None:
+            args.wait_traffic=300 if args.node else 0
+        require(not (args.node and conn and conn[3]==NODE_PORT),"SSH 正在使用 2222，无法部署 Node。")
         args.rules = port_plan(args, conn[3] if conn else None)
         require(1 <= args.mbps <= 100000, "带宽超出范围。")
     if args.action in ("apply", "komari"):
@@ -2833,7 +3177,25 @@ def main():
         field("完成后重启","本次跳过" if args.no_reboot else "仅系统要求时，成功后延迟 60 秒自动重启")
     else:
         log("[只读检查 · 不修改系统]")
-    args.rtt = select_rtt(args.rtt)
+    if args.docker:
+        field("Docker / Compose","缺少时安装，启用 Docker 服务和开机启动")
+    if args.node:
+        field("Remnawave Node","复用或创建，host 网络，NET_ADMIN，2222/TCP")
+        log("提示：安装的 Docker、Node 和 Swap 在后续失败时会保留。")
+    mode=args.rtt
+    if mode in (None,"auto","tcp") and (args.rtt_port==(conn[3] if conn else None)
+            or (args.node_default and args.rtt_port==NODE_PORT)):
+        require(mode!="tcp","采样端口与 SSH 或 Node 管理端口重叠，请更换 --rtt-port。")
+        log("采样端口与管理端口重叠，自动模式改用 Ping。")
+        mode="ping"
+    args.rtt_mode=mode
+    args.defer_rtt=(args.action=="apply" and mode in (None,"auto","tcp")
+                    and bool(args.docker or args.wait_traffic))
+    if args.defer_rtt:
+        field("业务 RTT",f"TCP {args.rtt_port}，最多等待 {args.wait_traffic} 秒后采样")
+        args.rtt=None
+    else:
+        args.rtt=select_rtt(mode,args.rtt_port)
     describe(conn, args.mbps, args.rtt, args)
     field("软件维护"," / ".join(label for label, enabled in [
         ("单次升级",args.upgrade),("自动安全更新",args.security_updates),("清理无用依赖和 APT 缓存",args.cleanup)] if enabled) or "跳过")
@@ -2852,6 +3214,10 @@ def main():
     preflight(conn)
     log(f"✓ SSH 正在监听 {conn[3]}/TCP，root 公钥登录和配置语法检查通过。")
     with lock():
+        key=None
+        if args.node:
+            PHASE="核对 Node 配置"
+            key=prepare_node(args)
         if args.komari:
             PHASE = "检查 Komari 配置"
             log("\n[准备 Komari · 通过基础检查后才会安装]")
@@ -2865,12 +3231,14 @@ def main():
             if getattr(args,"ufw_preview",None):
                 field("UFW 规则", args.ufw_preview.summary())
             print_ports(args.rules)
+            field("Docker / Compose","安装或复用" if args.docker else "跳过")
+            field("Remnawave Node","部署或复用（2222/TCP）" if args.node else "跳过")
             field("Komari 探针", args.komari or "跳过")
             field("自动重启", "本次跳过" if args.no_reboot else "仅系统要求时，成功后延迟 60 秒")
             if not ask("确认执行初始化？[Y/n]", True, yes_no):
                 log("已取消，未应用配置，未安排重启。")
                 return
-        apply_config(args,conn)
+        apply_config(args,conn,key)
 
 if __name__ == "__main__":
     try:
@@ -2880,6 +3248,8 @@ if __name__ == "__main__":
         field("原因", str(e) or "用户中断")
         if PHASE in ("检测主机并预览变更", "核对 SSH 密钥与监听端口", "检查 Komari 配置"):
             log("本次尚未修改 Swap、SSH、防火墙或内核参数，也未安排重启。")
+        elif PHASE in ("Docker 与 Compose","部署 Remnawave Node","等待业务流量与测量 RTT"):
+            log("已安装的组件和 Swap 会保留。尚未应用本次 SSH、UFW 或网络调优，未安排重启。")
         elif PHASE == "Komari Agent":
             log("本次没有安排重启。可使用 komari 命令单独重试，无需重跑初始化。")
         elif PHASE == "初始化后重启":
