@@ -1,6 +1,16 @@
-# Server Setup 1.8.2
+# Server Setup 1.8.3
 
 Debian 12 / 13、Ubuntu 22.04 / 24.04 服务器初始化脚本。需要 systemd、OpenSSH 和 Python 3，无需 pip。
+
+## 管理机应用部署（独立脚本，试用版）
+
+已完成系统初始化的全新管理机可使用 [部署指南](DEPLOY.md)。先运行只读检查，确认环境后再交互安装。不要在已有业务的机器上直接执行部署。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/deploy.sh) check
+```
+
+远程 Komari 仍要求 HTTPS。本机仅额外允许固定地址 `http://127.0.0.1:25774` 配合手动节点 Token，禁止 HTTP 自动发现。
 
 ## 一键交互初始化
 
@@ -202,10 +212,10 @@ python3 /root/server-setup.py komari https://monitor.example.com:4430 --komari-a
 
 AD Key 不写入节点配置。节点独立 Token 存在 `/opt/komari/config.json`，供 Agent 持续运行。重复执行时复用同一面板的本地 Token。重装后若要接回旧节点，将 `--komari-auto` 换成 `--komari-token-file -`，按提示输入旧 Token。
 
-## 手动校验 1.8.2
+## 手动校验 1.8.3
 
 如需固定 Python 脚本的 SHA-256，可复制下面的命令。下载内容变化时将停止，保留旧文件。
 
 ```bash
-cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo '32903f4cc66e5bd4401db362b3daefe50dcc1b6cd618dd22607053fc84ea5002  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
+cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo '0723d013ec38e46e4fe3683e082ca59fc1adec9769a17772bd5589423ea69473  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
 ```

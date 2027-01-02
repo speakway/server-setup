@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""服务器初始化 1.8.2
+"""服务器初始化 1.8.3
 Debian 12 / 13 · Ubuntu 22.04 / 24.04 · systemd + OpenSSH
 
 常用命令
@@ -843,7 +843,7 @@ def configure_role(args, parser):
 def setup_questions(args, conn):
     require(sys.stdin.isatty(), "setup 需要交互终端。自动执行请使用 apply 和命令行参数。")
     require(conn, "请用 root 密钥直接 SSH 登录服务器再运行 setup。")
-    log("[服务器初始化 1.8.2 · 回车采用方括号内的默认值]")
+    log("[服务器初始化 1.8.3 · 回车采用方括号内的默认值]")
     field("当前主机名", os.uname().nodename)
     if not args.hostname:
         args.hostname = ask("主机名 [保持不变]", None, hostname_arg)
@@ -2747,7 +2747,11 @@ UMask=0077
 WantedBy=multi-user.target
 """
 
+LOCAL_KOMARI = "http://127.0.0.1:25774"
+
 def komari_url(raw):
+    if raw == LOCAL_KOMARI:
+        return raw
     from urllib.parse import urlsplit
     error = "Komari 需要 HTTPS 根地址，可带端口，例如 https://monitor.example.com:4430"
     require(re.fullmatch(r"https://(?:[a-zA-Z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?/?", raw), error)
@@ -2812,6 +2816,7 @@ def komari_register(endpoint, key, name):
     # 每个 POST 都会创建新节点。不跟随跳转，不自动重试，不输出响应正文。
     import http.client
     from urllib.parse import urlsplit, urlencode
+    require(endpoint != LOCAL_KOMARI, "本机回环地址仅支持手动节点 Token。")
     url = urlsplit(komari_url(endpoint))
     conn = http.client.HTTPSConnection(url.hostname, url.port, timeout=20)
     cache = BASE/"komari-registration.json"
@@ -2924,6 +2929,7 @@ def komari_plan(args, preview=False):
     else:
         dev = komari_nic(args.komari_nic or prior.get("include_nics"))
     auto = args.komari_auto or args.komari_ad_key_file is not None
+    require(not (auto and endpoint == LOCAL_KOMARI), "本机回环地址仅支持手动节点 Token。")
     field("Komari 面板", endpoint)
     field("统计网卡", dev + "，不增加入站规则")
     field("远程控制", "关闭 Web 终端和远程命令")

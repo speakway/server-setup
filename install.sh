@@ -17,12 +17,12 @@ main() {
     if (( $# == 0 )); then
         set -- setup
     fi
-    local sha='32903f4cc66e5bd4401db362b3daefe50dcc1b6cd618dd22607053fc84ea5002'
+    local sha='0723d013ec38e46e4fe3683e082ca59fc1adec9769a17772bd5589423ea69473'
     local url='https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py'
     local path='/root/server-setup.py'
     tmp=$(mktemp "$path.XXXXXXXX")
     trap 'rm -f -- "$tmp"' EXIT
-    echo "正在下载 Server Setup 1.8.2 …"
+    echo "正在下载 Server Setup 1.8.3 …"
     curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 \
         --max-time 60 --retry 2 -o "$tmp" "$url?sha256=$sha"
     if ! printf '%s  %s\n' "$sha" "$tmp" | sha256sum -c --status -; then
