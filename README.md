@@ -1,4 +1,4 @@
-# Server Setup 1.6
+# Server Setup 1.7
 
 Debian 12 / 13、Ubuntu 22.04 / 24.04 服务器初始化脚本。需要 systemd、OpenSSH 和 Python 3，无需 pip。
 
@@ -10,7 +10,31 @@ Debian 12 / 13、Ubuntu 22.04 / 24.04 服务器初始化脚本。需要 systemd�
 bash <(curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/install.sh)
 ```
 
-启动器会下载并校验 Python 脚本。校验通过后更新 `/root/server-setup.py`，默认进入 `setup` 引导。按提示输入主机名、套餐带宽、延迟、Docker、Remnawave Node、端口和可选的 Komari 配置，核对预览后确认。最后输入 `n` 取消初始化，本机保留已下载的脚本。只想预览可在命令末尾加 `check`。
+启动器会下载并校验 Python 脚本。校验通过后更新 `/root/server-setup.py`，默认进入 `setup` 引导。先选择服务器用途，按提示填写配置，核对预览后确认。最后输入 `n` 取消初始化，本机保留已下载的脚本。只想预览可在命令末尾加 `check`。
+
+| 用途 | Docker / Compose | 默认公网 TCP | 延迟测量 |
+| --- | --- | --- | --- |
+| 1 普通服务器 `general`（默认） | 可选，默认跳过 | 443 | 自动，可指定 |
+| 2 Remnawave 节点机 `node` | 安装或复用，启动 Node | 443、2222 | 默认等待业务流量 |
+| 3 管理服务器 `manager` | 安装或复用 | 80、443 | 跳过 |
+
+SSH 单独管理，UDP 默认不新增。可用 `--role` 指定用途。没有指定用途时，`check`、`apply` 和带有 Docker 或 Node 开关的 `setup` 延续原有逻辑。
+
+## 管理服务器
+
+准备好 Docker Engine、Compose 和系统基础环境，供后续部署反向代理、面板或订阅服务。安装阶段不部署业务容器、数据库、Remnawave Node 或 Docker 管理面板。Komari Agent 默认跳过，按需开启。
+
+先下载脚本并预览管理机计划，第二条命令进入交互确认。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/install.sh) check --role manager
+python3 /root/server-setup.py setup --role manager
+```
+
+- 系统仍配置 SSH、UFW、BBR 和 fq、Swap、系统日志及安全更新。跳过带宽输入、连接采样与 Ping 测量，保留 TCP 缓冲区上限。管理模式不接受 Node 部署或带宽、RTT 调优参数。
+- 默认开放 80、443 供反向代理使用。仅需 HTTPS 可填 `443`，暂不对外提供服务可填 `none`。已有放行规则保留，不会自动关闭 2222。
+- 新装使用 Docker 官方 APT 源（[Debian](https://docs.docker.com/engine/install/debian/) / [Ubuntu](https://docs.docker.com/engine/install/ubuntu/)）。安装时禁止 APT 移除冲突包。仅在新装且没有 `/etc/docker/daemon.json` 时写入 [json-file 日志轮转](https://docs.docker.com/engine/logging/drivers/json-file/)，默认每个容器最多保留 3 个 10 MiB 文件。已有 Docker 复用原日志配置，检查服务与 Compose，缺插件时尝试从现有软件源补装。
+- [Docker 发布的端口可能绕过 UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)。建议只公开反向代理端口，数据库和缓存留在容器网络内。后续网络回滚会保留已安装的软件、Docker 软件源和日志配置。
 
 ## 自定义 Ping 目标
 
@@ -30,7 +54,7 @@ python3 /root/server-setup.py check --rtt auto --ping-target example.com
 
 ## Docker 和 Remnawave Node
 
-引导中两项默认均为是。跳过 Docker 时不再询问 Node。仅需 Docker 时，第二项选 `n`。
+引导中选择 2，或使用 `setup --role node`。仅需 Docker 的普通服务器可选择 1，然后选择安装 Docker。
 
 1. 在面板准备节点，管理端口填 `2222`。首次部署按提示粘贴 `SECRET_KEY`，输入不回显。可直接粘贴密钥值或单行 `SECRET_KEY=...`。最后确认后才写入磁盘。
 2. 脚本准备 Swap，复用本机 Docker 或下载并执行 [Docker 官方安装脚本](https://get.docker.com)，启用服务和开机启动，检查 Compose 插件。生产环境如需固定版本，可提前自行安装。
@@ -65,14 +89,14 @@ python3 /root/server-setup.py apply --node --rtt-port 8443 --tcp 8443,2222
 
 | 输入项 | 直接回车 | 输入 `none` | 自定义示例 |
 | --- | --- | --- | --- |
-| 放行 TCP 端口 | 普通主机 443，Node 另加 2222 | 不新增公网 TCP 业务端口 | `443,8443,8000-8010` |
+| 放行 TCP 端口 | 普通主机 443，节点机 443、2222，管理机 80、443 | 不新增公网 TCP 业务端口 | `443,8443,8000-8010` |
 | 放行 UDP 端口 | 不新增 | 不新增 | `443,5000-5010` |
 
 - **`none` 不会关闭以前放行的端口。** 如果已有 2222 规则，重新运行仍会保留。请核对预览和最终 UFW 列表。
 - 自定义值会替代该项默认值。只填 `8443` 不会额外添加 443。列表接受中英文逗号，范围包含首尾，端口限 1–65535。重复或重叠端口会合并。
 - 当前 SSH 端口自动识别，默认限制新连接频率。输入的 TCP 范围即使包含 SSH 端口，也会排除该端口，SSH 仍单独管理。同号 UDP 可独立配置。
 - 填在公网列表里的端口会向所有来源放行。管理服务如需限制来源，使用下方的 `--allow-from`。脚本保留自定义规则，遇到冲突会提示核对。
-- 部署 Node 或识别到运行中的匹配容器时，默认公网 TCP 为 `443,2222`。已有 2222 自定义限制时保留原规则。指定 `--no-node` 会跳过自动添加 2222。输入 `none` 或仅填 `443` 后，请确认面板仍能连接。
+- 部署 Node 或在未指定角色时识别到运行中的匹配容器时，默认公网 TCP 为 `443,2222`。已有 2222 自定义限制时保留原规则。指定 `--no-node` 会跳过自动添加 2222。输入 `none` 或仅填 `443` 后，请确认面板仍能连接。
 
 ### 执行前对比防火墙变更
 
@@ -126,7 +150,7 @@ python3 /root/server-setup.py status
 python3 /root/server-setup.py --help
 ```
 
-- `check` 只读预览。默认从本机 443 连接估计延迟，无可用样本时尝试 Ping 223.5.5.5。采样独立于端口放行。经过中转时可用 `--rtt 50` 指定毫秒数。
+- `check` 只读预览。管理服务器跳过测量，其他用途默认从本机 443 连接估计延迟，无可用样本时尝试 Ping 223.5.5.5。采样独立于端口放行。经过中转时可用 `--rtt 50` 指定毫秒数。
 - `apply` 直接执行，无交互确认。默认带宽 500 Mbps，保留主机名。配置 BBR、fq、Swap、日志限制、UFW 和 SSH，禁止 root 密码登录，关闭普通 Ping 应答。默认升级软件、配置日常安全更新、清理无用依赖和 APT 缓存。
 - `status` 只读检查本机状态，默认根据 UFW 当前规则查看监听。要核对指定规则，可加与初始化相同的 `--tcp`、`--udp` 和 `--allow-from`。本机监听不代表外网一定可达。
 - `rollback` 仅在中断或自动恢复失败且仍有备份时使用，恢复本次网络、SSH 和防火墙变更。不会降级软件、移除 Swap 或取消已配置的自动更新。成功后临时备份会删除。
@@ -143,10 +167,10 @@ python3 /root/server-setup.py komari https://monitor.example.com:4430 --komari-a
 
 AD Key 不写入节点配置。节点独立 Token 存在 `/opt/komari/config.json`，供 Agent 持续运行。重复执行时复用同一面板的本地 Token。重装后若要接回旧节点，将 `--komari-auto` 换成 `--komari-token-file -`，按提示输入旧 Token。
 
-## 手动校验 1.6
+## 手动校验 1.7
 
 如需固定 Python 脚本的 SHA-256，可复制下面的命令。下载内容变化时将停止，保留旧文件。
 
 ```bash
-cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo '17b870eb705d70f1b71b664caab9fa9946d41b7b5a62c32eee1f1ea3262e7663  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
+cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo 'a04225f599f51d83cf6abce8a7bd57b40b47fc2842f3864477f57b820a6fd4cc  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
 ```

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""服务器初始化 1.6
+"""服务器初始化 1.7
 Debian 12 / 13 · Ubuntu 22.04 / 24.04 · systemd + OpenSSH
 
 常用命令
     python3 server-setup.py setup              # 交互引导，预览后确认
+    python3 server-setup.py setup --role manager  # 管理机，准备 Docker 与 Compose
+    python3 server-setup.py check --role manager  # 只读预览管理机计划
     python3 server-setup.py status             # 只读查看当前状态
     python3 server-setup.py check              # 只读预览
     python3 server-setup.py apply              # 500 Mbps，不安装 Docker 或 Node
@@ -23,13 +25,14 @@ Komari 探针（可选）
 
 执行前
     1. 确认商家控制台可用。用 root 密钥登录，脚本放在 /root。
-    2. 直连时让客户端通过 TCP 443 传输数据。无样本时自动 Ping 223.5.5.5。
+    2. 管理服务器跳过延迟测量。普通服务器或节点直连时让客户端通过 TCP 443 传输数据。无样本时自动 Ping 223.5.5.5。
     3. 经中转时，443 只测到上一跳。可用 --rtt ping 或填写实测毫秒数。
 
 默认行为
     · 启用 BBR + fq，保留已有自定义队列。
     · 禁止 root 密码登录，限制 SSH 连接频率，关闭 Ping 应答。
-    · 默认 TCP 443，部署或识别到运行中的 Node 时另加 2222。--tcp none 不新增公网 TCP，已有规则不会删除。
+    · 普通服务器默认 TCP 443，节点机 443、2222，管理服务器 80、443。
+    · --tcp none 不新增公网 TCP，已有规则不会删除。
     · 检查 Swap，升级软件，解除 APT 更新任务屏蔽并启用安全更新，清理无用依赖。
     · 检查时间和磁盘，限制 journald 日志。只有指定 --hostname 才改主机名。
     · 最终检查通过后删除临时备份。仅在系统要求时延迟 60 秒重启。
@@ -44,6 +47,7 @@ import ipaddress
 import json
 import math
 import os
+import platform
 from pathlib import Path
 import re
 import shlex
@@ -733,6 +737,8 @@ def parse_restricted(value):
     return PortRule(m[2].lower(),lo,hi,addr)
 
 def default_tcp(args):
+    if getattr(args, "role", None) == "manager":
+        return ((80,80), (443,443))
     ports=[(443,443)]
     if getattr(args,"node_default",False) and not any(
             r.proto=="tcp" and r.first<=NODE_PORT<=r.last for r in args.allow_from):
@@ -796,21 +802,60 @@ def bandwidth(value):
         raise argparse.ArgumentTypeError("带宽须为 1–100000 之间的整数，单位 Mbps。")
     return int(value)
 
+ROLES = {"general": "普通服务器", "node": "Remnawave 节点机", "manager": "管理服务器"}
+
+def parse_role(value):
+    names = {"1": "general", "2": "node", "3": "manager"}
+    if value not in names:
+        raise ValueError("请选择 1、2 或 3。")
+    return names[value]
+
+def configure_role(args, parser):
+    # 保留带旧版 Docker / Node 开关的引导，以及无角色的非交互命令。
+    if args.guided and args.role is None and args.node is None and args.docker is None:
+        require(sys.stdin.isatty() and connection(), "请通过交互式 SSH 终端用 root 密钥登录，再运行 setup。")
+        log("[选择服务器用途]")
+        log("  1. 普通服务器         Docker 可选，默认 TCP 443")
+        log("  2. Remnawave 节点机   Docker + Node，默认 TCP 443、2222")
+        log("  3. 管理服务器         Docker + Compose，默认 TCP 80、443，跳过 RTT 探测")
+        args.role = ask("服务器用途 [1]", "general", parse_role)
+    if args.role is None:
+        return
+    if args.role == "node":
+        if args.node is False:
+            parser.error("节点机需要 Node，不能与 --no-node 同用。")
+        args.node = True
+        return
+    if args.node:
+        parser.error("部署 Node 请使用 --role node，或省略 --role。")
+    args.node = False
+    if args.role == "manager":
+        if args.docker is False:
+            parser.error("管理服务器需要 Docker，不能与 --no-docker 同用。")
+        if args.fix_buffers or any(v is not None for v in (
+                args.mbps, args.rtt, args.ping_target, args.rtt_port, args.wait_traffic)):
+            parser.error("管理服务器跳过带宽和延迟调优，请移除 --mbps、--rtt、--ping-target、--rtt-port、--wait-traffic 或 --fix-buffers。")
+        args.docker = True
+
 def setup_questions(args, conn):
     require(sys.stdin.isatty(), "setup 需要交互终端。自动执行请使用 apply 和命令行参数。")
     require(conn, "请用 root 密钥直接 SSH 登录服务器再运行 setup。")
-    log("[服务器初始化 1.6 · 回车采用方括号内的默认值]")
+    log("[服务器初始化 1.7 · 回车采用方括号内的默认值]")
     field("当前主机名", os.uname().nodename)
     if not args.hostname:
         args.hostname = ask("主机名 [保持不变]", None, hostname_arg)
-    if args.mbps is None:
+    if args.role == "manager":
+        log("管理服务器将准备 Docker 与 Compose，跳过 Node 部署和 RTT 测量。")
+    elif args.mbps is None:
         args.mbps = ask("套餐带宽 Mbps [500]", 500, bandwidth)
-    if args.rtt is None:
+    if args.role != "manager" and args.rtt is None:
         args.rtt = ask("RTT [自动检测]  可填整数毫秒数、tcp 或 ping（下一步可填 IP 或域名）", "auto", parse_rtt)
     if args.rtt=="ping" and not args.ping_target:
         ask_ping(args)
     if args.docker is None:
-        args.docker = ask("准备 Docker 和 Compose？[Y/n]  已安装则复用",True,yes_no)
+        default = args.role != "general"
+        hint = "Y/n" if default else "y/N"
+        args.docker = ask(f"准备 Docker 和 Compose？[{hint}]  已安装则复用", default, yes_no)
     if args.docker and args.node is None:
         args.node = ask("部署或复用 Remnawave Node？[Y/n]  管理端口 2222/TCP",True,yes_no)
     args.node_default = args.node or (args.node is None and args.detected_node)
@@ -819,11 +864,14 @@ def setup_questions(args, conn):
     if args.tcp is None:
         ports = ",".join(str(lo) for lo,_ in default_tcp(args) if lo!=conn[3])
         hint = "回车采用默认值，none 不新增" if ports else "回车或 none 不新增"
-        args.tcp = ask(f"放行 TCP 端口 [{ports or '无'}]  {hint}。例 443,2222,8000-8010",None,parse_ports)
+        example = "80,443,8000-8010" if args.role == "manager" else "443,2222,8000-8010"
+        args.tcp = ask(f"放行 TCP 端口 [{ports or '无'}]  {hint}。例 {example}", None, parse_ports)
     if args.udp is None:
         args.udp = ask("放行 UDP 端口 [无]  回车或 none 不新增。例 443,5000-5010", (), parse_ports)
     log("\n[可选探针]")
-    if args.komari is None and ask("安装 Komari 探针？[Y/n]", True, yes_no):
+    agent_default = args.role != "manager"
+    hint = "Y/n" if agent_default else "y/N"
+    if args.komari is None and ask(f"安装 Komari 探针？[{hint}]", agent_default, yes_no):
         args.komari = ask("Komari 面板 HTTPS 地址 [回车跳过]", None, komari_url)
     if args.komari and args.komari_token_file is None and args.komari_ad_key_file is None:
         args.komari_auto = True
@@ -1342,24 +1390,85 @@ def prepare_node(args):
         return None
     return node_key(args.node_key_file)
 
-def ensure_docker():
+APT_DIR = Path("/etc/apt")
+DOCKER_CONFIG = Path("/etc/docker/daemon.json")
+
+def manager_docker_source():
+    info = platform.freedesktop_os_release()
+    distro = info.get("ID")
+    suite = info.get("UBUNTU_CODENAME") or info.get("VERSION_CODENAME")
+    require(suite and suite in {"debian": ("bookworm", "trixie"),
+                                "ubuntu": ("jammy", "noble")}.get(distro, ()),
+            "无法确认 Docker 官方源对应的系统版本，请先手动安装 Docker。")
+    repo = f"https://download.docker.com/linux/{distro}"
+    folder = APT_DIR/"sources.list.d"
+    sources = [APT_DIR/"sources.list", *folder.glob("*.list"), *folder.glob("*.sources")]
+    if any(repo in line for path in sources for line in read(path).splitlines()
+           if not line.lstrip().startswith("#")):
+        log("✓ 检测到 Docker 软件源，保留已有配置。")
+        return
+    source_file = folder/"docker.sources"
+    key = APT_DIR/"keyrings/docker.asc"
+    require(not source_file.exists() and not source_file.is_symlink() and not key.is_symlink(),
+            "已有其他 Docker 软件源配置或符号链接，请先检查。")
+    arch = cmd("dpkg", "--print-architecture")
+    require(re.fullmatch(r"[a-z0-9-]+", arch), "无法确认系统架构。")
+    public_key = cmd("curl", "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+                     "--retry", "2", "--connect-timeout", "10", "--max-time", "60",
+                     repo + "/gpg", timeout=210)
+    require(public_key.startswith("-----BEGIN PGP PUBLIC KEY BLOCK-----") and
+            public_key.endswith("-----END PGP PUBLIC KEY BLOCK-----"), "Docker 软件源公钥下载异常。")
+    if key.exists():
+        require(read(key) == public_key, f"已有不同的 {key}，请先核对，未覆盖。")
+    else:
+        atomic(key, public_key + "\n", 0o644)
+    data = (f"Types: deb\nURIs: {repo}\nSuites: {suite}\nComponents: stable\n"
+            f"Architectures: {arch}\nSigned-By: {key}\n")
+    atomic(source_file, data, 0o644)
+    try:
+        packages("-o", "APT::Update::Error-Mode=any", "update")
+    except BaseException:
+        # 源不可达时，避免后续所有系统更新继续失败。
+        if not source_file.is_symlink() and read(source_file) == data.strip():
+            source_file.unlink()
+        raise
+
+def install_manager_docker():
+    log("正在通过 Docker 官方 APT 源安装 Engine 和 Compose …")
+    packages("-o", "APT::Update::Error-Mode=any", "update")
+    packages("-y", "--no-remove", "install", "ca-certificates", "curl")
+    manager_docker_source()
+    # 在新服务首次启动前设置，已有配置一律保留，不额外重启 Docker。
+    if DOCKER_CONFIG.exists() or DOCKER_CONFIG.is_symlink():
+        log("已有 Docker 配置，保留原有日志策略。")
+    else:
+        config = {"log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}}
+        atomic(DOCKER_CONFIG, json.dumps(config, indent=2) + "\n")
+        log("✓ 已设置新容器默认日志轮转，每个容器 10 MiB × 3。")
+    packages("-y", "--no-remove", "install", "docker-ce", "docker-ce-cli", "containerd.io",
+             "docker-buildx-plugin", "docker-compose-plugin")
+
+def ensure_docker(manager=False):
     global PHASE
     PHASE="Docker 与 Compose"
     log("\n[Docker Engine 与 Compose]")
     if not shutil.which("docker"):
         require(not shutil.which("dockerd") and not Path("/var/run/docker.sock").exists(),
                 "已有 Docker 服务但缺少命令行工具，请先检查原安装。")
-        require(shutil.which("curl"), "安装 Docker 需要 curl。")
-        log("正在下载 Docker 官方安装脚本并安装，可能需要几分钟 …")
-        with tempfile.TemporaryDirectory(dir=BASE) as tmp:
-            installer = Path(tmp)/"get-docker.sh"
-            cmd("curl","-q","-fsSL","--proto","=https","--proto-redir","=https","--retry","2",
-                "--connect-timeout","10","--max-time","60","-o",installer,"https://get.docker.com",timeout=210)
-            require(installer.is_file() and installer.stat().st_size>0,"Docker 安装脚本下载为空。")
-            cmd("sh",installer,timeout=1200)
+        if manager:
+            install_manager_docker()
+        else:
+            require(shutil.which("curl"), "安装 Docker 需要 curl。")
+            log("正在下载 Docker 官方安装脚本并安装，可能需要几分钟 …")
+            with tempfile.TemporaryDirectory(dir=BASE) as tmp:
+                installer = Path(tmp)/"get-docker.sh"
+                cmd("curl","-q","-fsSL","--proto","=https","--proto-redir","=https","--retry","2",
+                    "--connect-timeout","10","--max-time","60","-o",installer,"https://get.docker.com",timeout=210)
+                require(installer.is_file() and installer.stat().st_size>0,"Docker 安装脚本下载为空。")
+                cmd("sh",installer,timeout=1200)
         require(shutil.which("docker"),"安装后未找到 docker 命令。")
     else:
-        log("✓ Docker 已安装，跳过官方安装脚本。")
+        log("✓ Docker 已安装，复用本机环境和日志策略。")
     if not docker_active() or cmd("systemctl","is-enabled","docker.service",optional=True)!="enabled":
         cmd("systemctl","enable","--now","docker.service",timeout=120)
     field("Docker Engine",local_docker("version","--format","{{.Server.Version}}"))
@@ -1736,7 +1845,9 @@ def describe(conn, mbps, rtt, args):
               f"  {getattr(args,'swap_reason','按设备类型')}")
     log("")
     log("[网络计划 · 当前 → 目标]")
-    if getattr(args,"defer_rtt",False):
+    if getattr(args, "role", None) == "manager":
+        field("带宽 / RTT", "跳过测量，保留 TCP 缓冲区上限")
+    elif getattr(args,"defer_rtt",False):
         field("带宽 / RTT", f"{mbps} Mbps / 稍后测量，再计算 TCP 缓冲区上限")
     else:
         field("带宽 / RTT", f"{mbps} Mbps / " + (f"{rtt} ms" if rtt is not None else "未采集到，保留缓冲区上限"))
@@ -1753,7 +1864,7 @@ def describe(conn, mbps, rtt, args):
             print_change(k,before[k],plan.get(k,before[k]))
     if min(ram // 48, free // 24) < 8:
         log("提示：内存余量较低，保留当前 TCP 缓冲区上限。")
-    if any(int(before[k].split()[1]) >= 16 * MIB for k in (RX, TX)):
+    if getattr(args, "role", None) != "manager" and any(int(before[k].split()[1]) >= 16 * MIB for k in (RX, TX)):
         log("提示：TCP 初始值达到 16 MiB。--fix-buffers 仅修正已知旧模板。")
     if shutil.which("ufw"):
         if ufw_echo_patch({k: plan[k] for k in (PING4, PING6) if k in plan}) is not None:
@@ -2908,7 +3019,7 @@ def apply_config(args,conn,key=None):
     installing_ufw = not shutil.which("ufw")
     ensure_swap()
     if args.docker:
-        ensure_docker()
+        ensure_docker(getattr(args, "role", None) == "manager")
     if args.node:
         deploy_node(key)
     if args.defer_rtt:
@@ -2951,6 +3062,9 @@ def apply_config(args,conn,key=None):
                         "最终检查发现出口网卡队列发生变化。")
         if args.node:
             node_ready()
+        if getattr(args, "role", None) == "manager":
+            field("Docker Engine", local_docker("version", "--format", "{{.Server.Version}}"))
+            field("Docker Compose", local_docker("compose", "version", "--short"))
         host_settings(args)
     except BaseException:
         if d:
@@ -2983,7 +3097,12 @@ HELP_DETAILS = """主机与状态
     · 保留 mq 根队列和限速策略。回滚后会核对网卡和队列参数再重试。
     · 通过本机路由表识别出口网卡。带宽单位为 Mbps。
 
-延迟来源（check 和 apply 通用）
+管理服务器（--role manager）
+    · 首次安装使用 Docker 官方 APT 源，已有 Docker 直接复用。跳过带宽、RTT 和 Node 部署。
+    · 新装且无 daemon.json 时设置日志轮转，每个容器最多 3 个文件，每个 10 MiB。
+    · 只准备运行环境，不部署业务面板。已发布的容器端口可能绕过 UFW，请核对映射。
+
+延迟来源（普通服务器和节点机）
     默认         采集 5 轮 TCP 443 连接，无有效样本才 Ping 223.5.5.5。
     --rtt tcp    仅采集指定业务端口，适合直连且不希望主动探测的机器。
     --rtt ping   直接 Ping 5 次，按有效回复的中位数估算 RTT。
@@ -2998,7 +3117,7 @@ HELP_DETAILS = """主机与状态
 登录与防火墙
     · setup、check 和 apply 均显示防火墙变更对比。按 UFW 规则统计，范围算一项，SSH 放行改限频算调整。
     · UFW 使用当前 SSH 端口，已有规则可能放行其他端口。
-    · TCP 回车采用 443，部署或识别 Node 时另加 2222，UDP 回车不新增。输入 none 不新增对应协议的公网放行，保留已有规则。
+    · TCP 回车按服务器用途取默认值，UDP 回车不新增。输入 none 不新增对应协议的公网放行，保留已有规则。
     · 例如 --tcp 443,8443,8000-8010 --udp none。范围包含当前 SSH 端口时会单独排除该 TCP 端口。
     · 用 --allow-from 8443/tcp=203.0.113.5 限制访问，可重复。该端口不能同时出现在公网列表。
     · 若只允许特定来源访问 443，请显式指定 --tcp none --allow-from 443/tcp=203.0.113.5。
@@ -3064,7 +3183,8 @@ def parser():
     p._optionals.title = "帮助"
     p.add_argument("-h", "--help", action="help", help="显示使用说明并退出")
 
-    host = p.add_argument_group("主机名称")
+    host = p.add_argument_group("服务器用途与名称")
+    host.add_argument("--role", choices=ROLES, help="general 普通服务器，node 节点机，manager 管理服务器。用于 setup、check 和 apply")
     host.add_argument("--hostname", type=hostname_arg, metavar="名称", help="设置系统主机名，并用于 Komari 首次自动发现")
     net = p.add_argument_group("带宽与内存")
     net.add_argument("--mbps", type=bandwidth, default=None, metavar="Mbps", help="套餐带宽，默认 500")
@@ -3083,7 +3203,7 @@ def parser():
     node.add_argument("--node-key-file",metavar="文件",help="首次部署时读取 root 私有密钥文件，- 表示标准输入，隐含 --node")
 
     fw = p.add_argument_group("SSH 与防火墙")
-    fw.add_argument("--tcp", type=parse_ports, metavar="端口", help="公网 TCP，默认 443，Node 另加 2222。none 不新增，支持 443,8000-8010")
+    fw.add_argument("--tcp", type=parse_ports, metavar="端口", help="公网 TCP，普通 443，节点 443、2222，管理 80、443。none 不新增，支持 443,8000-8010")
     fw.add_argument("--udp", type=parse_ports, metavar="端口", help="公网 UDP，默认 none 不新增，支持 443,5000-5010")
     fw.add_argument("--allow-from", type=parse_restricted, action="append", default=[], metavar="端口/协议=IP或网段",
                     help="仅向指定来源放行，可重复。例如 8443/tcp=203.0.113.5")
@@ -3131,14 +3251,15 @@ def main():
     require(sys.platform == "linux" and os.geteuid() == 0, "请在 Linux 服务器上用 root 运行。")
     args.guided = args.action == "setup"
     if args.action not in ("setup","apply","check") and any(x is not None for x in
-            (args.docker,args.node,args.node_key_file,args.wait_traffic,args.rtt_port,args.ping_target)):
-        p.error("Docker、Node 和采样参数仅用于 setup、check 或 apply。")
+            (args.role,args.docker,args.node,args.node_key_file,args.wait_traffic,args.rtt_port,args.ping_target)):
+        p.error("服务器用途、Docker、Node 和采样参数仅用于 setup、check 或 apply。")
     if args.node_key_file is not None:
         if not args.node_key_file or args.node is False:
             p.error("--node-key-file 需有效路径且不能与 --no-node 同用。")
         if args.node_key_file=="-" and "-" in (args.komari_token_file,args.komari_ad_key_file):
             p.error("请只让一种凭据使用标准输入，另一种使用私有文件。")
         args.node=True
+    configure_role(args, p)
     if args.node:
         if args.docker is False:
             p.error("--node 需要 Docker，不能与 --no-docker 同用。")
@@ -3235,12 +3356,19 @@ def main():
         field("完成后重启","本次跳过" if args.no_reboot else "仅系统要求时，成功后延迟 60 秒自动重启")
     else:
         log("[只读检查 · 不修改系统]")
+    if args.role:
+        field("服务器用途", ROLES[args.role])
+    if args.role == "manager":
+        field("Docker 安装", "复用现有安装，新装使用 Docker 官方 APT 源")
+        field("容器日志", "仅新装且无 daemon.json 时设置 json-file，每个容器 10 MiB × 3")
+        log("提示：Docker 发布的端口可能绕过 UFW。请仅公开必要的反向代理端口。")
+        log("Docker、APT 源和 Swap 在后续网络回滚时会保留。")
     if args.docker:
         field("Docker / Compose","缺少时安装，启用 Docker 服务和开机启动")
     if args.node:
         field("Remnawave Node","复用或创建，host 网络，NET_ADMIN，2222/TCP")
         log("提示：安装的 Docker、Node 和 Swap 在后续失败时会保留。")
-    mode=args.rtt
+    mode="skip" if args.role=="manager" else args.rtt
     if mode in (None,"auto","tcp") and (args.rtt_port==(conn[3] if conn else None)
             or (args.node_default and args.rtt_port==NODE_PORT)):
         require(mode!="tcp","采样端口与 SSH 或 Node 管理端口重叠，请更换 --rtt-port。")
@@ -3249,7 +3377,9 @@ def main():
     args.rtt_mode=mode
     args.defer_rtt=(args.action=="apply" and mode in (None,"auto","tcp")
                     and bool(args.docker or args.wait_traffic))
-    if args.defer_rtt:
+    if mode == "skip":
+        args.rtt = None
+    elif args.defer_rtt:
         field("业务 RTT",f"TCP {args.rtt_port}，最多等待 {args.wait_traffic} 秒后采样")
         args.rtt=None
     else:
@@ -3284,7 +3414,10 @@ def main():
             PHASE = "确认初始化"
             log("\n[最后确认]")
             field("主机名", args.hostname.lower() if args.hostname else os.uname().nodename)
-            field("带宽", f"{args.mbps} Mbps")
+            if args.role:
+                field("服务器用途", ROLES[args.role])
+            if args.role != "manager":
+                field("带宽", f"{args.mbps} Mbps")
             field("SSH", f"{conn[3]}/TCP，禁止 root 密码登录" + ("，限制新连接频率" if args.limit_ssh else ""))
             if getattr(args,"ufw_preview",None):
                 field("UFW 规则", args.ufw_preview.summary())
