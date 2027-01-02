@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""服务器初始化 1.8
+"""服务器初始化 1.8.1
 Debian 12 / 13 · Ubuntu 22.04 / 24.04 · systemd + OpenSSH
 
 常用命令
@@ -842,7 +842,7 @@ def configure_role(args, parser):
 def setup_questions(args, conn):
     require(sys.stdin.isatty(), "setup 需要交互终端。自动执行请使用 apply 和命令行参数。")
     require(conn, "请用 root 密钥直接 SSH 登录服务器再运行 setup。")
-    log("[服务器初始化 1.8 · 回车采用方括号内的默认值]")
+    log("[服务器初始化 1.8.1 · 回车采用方括号内的默认值]")
     field("当前主机名", os.uname().nodename)
     if not args.hostname:
         args.hostname = ask("主机名 [保持不变]", None, hostname_arg)
@@ -964,8 +964,11 @@ def tree_label(dev, tree):
             kind += "（子队列 " + " / ".join(leaves) + "）"
     return f"{dev}  {kind}"
 
-def qdisc_status():
-    return tree_label(*outlet())
+def queue_note(dev, tree, default):
+    if default == "fq" and tree.get("root") == ["mq", "0:"] and any(
+            v[0] in ("fq_codel", "pfifo_fast") and v[1] == "0:"
+            for k, v in tree.items() if k != "root"):
+        log(f"提示：系统默认已是 fq，{dev} 仍有其他子队列。下次重启后用 tc qdisc show dev {dev} 复核。")
 
 def fq_plan():
     default = netval(QD)
@@ -1004,27 +1007,40 @@ def fq_plan():
             policy["retry"] = True
             policy["reason"] = f"已核实 {dev} 队列由上次回滚恢复，将重试切换到 fq"
     policy["manage"]=True
-    policy["changes"]={key:tree[key] for key in slots if tree[key][0]!="fq"}
+    if root == "mq":
+        # mq 0: 的 :N 没有可供内核查找的非零父句柄。不能按 parent :N
+        # 替换，也不重建正在承载 SSH 的根队列。只为新建的子队列设置默认值。
+        if any(tree[key][0] != "fq" for key in slots):
+            policy["reason"] = (f"保留 {dev} 的 mq 根队列和当前子队列，仅设置系统默认 fq。"
+                                "新建子队列时使用默认值，重启后请复核。")
+    elif root != "fq":
+        policy["changes"] = {"root": tree["root"]}
     return policy
 
 def queues(preview=False):
     if not preview:
-        field("系统默认队列",netval(QD))
-        field("出口网卡队列",qdisc_status())
+        default = netval(QD)
+        dev, tree = outlet()
+        field("系统默认队列",default)
+        field("出口网卡队列",tree_label(dev,tree))
+        queue_note(dev, tree, default)
         return
     q=fq_plan()
     target="fq" if q["manage"] else q["default"]
     field("系统默认队列",change(q["default"],target))
     current=tree_label(q["dev"],q["tree"])
     if q["changes"]:
-        current += " → " + ("fq" if "root" in q["changes"] else "mq（子队列 fq）")
+        current += " → fq"
     field("出口网卡队列",current)
     if q["reason"]:
         field("队列提示",q["reason"])
 
 def replace_slot(dev, slot, kind):
     where = ["root"] if slot == "root" else ["parent",slot]
-    cmd("tc","qdisc","replace","dev",dev,*where,kind,timeout=10)
+    try:
+        cmd("tc","qdisc","replace","dev",dev,*where,kind,timeout=10)
+    except RuntimeError as error:
+        raise RuntimeError(f"切换 {dev} 的 {slot} 队列到 {kind} 失败。{error}") from error
 
 def install_fq(q, d):
     if not q["changes"]:
@@ -1817,12 +1833,15 @@ def system_status(options=None, limit=True):
             report("磁盘 " + path, desc + ("，" + issue if issue else ""), "warn" if issue else "ok")
     show_time(current_zone(), report=report)
     log("\n[网络与登录]")
+    default_qdisc = None
     for key in (CC,QD,RX,TX,AUTO,PING4,PING6):
         with probe(LABELS[key]):
             if key==PING6 and not Path("/proc/sys",*key.split(".")).exists():
                 report(LABELS[key], "内核无此开关", "skip")
                 continue
             val = netval(key)
+            if key == QD:
+                default_qdisc = val
             target = {CC:"bbr",QD:"fq",AUTO:"1"}.get(key)
             report(LABELS[key], fmt_value(key,val), "warn" if target and val!=target else "ok")
     with probe("出口网卡队列"):
@@ -1831,6 +1850,7 @@ def system_status(options=None, limit=True):
         if leaves == ["mq"]:
             leaves = [v[0] for k,v in tree.items() if k!="root"]
         report("出口网卡队列", tree_label(dev,tree), "ok" if set(leaves)=={"fq"} else "warn")
+        queue_note(dev, tree, default_qdisc)
     ssh = None
     with probe("SSH 认证", "fail"):
         conn = connection()
@@ -3121,6 +3141,9 @@ def apply_config(args,conn,key=None):
                 actual = netval(k)
                 require(actual==want, f"最终检查发现 {k} 期望 {want}，实际 {actual}。")
             q=planned.get("fq",{})
+            if q.get("manage"):
+                require(netval(QD) == "fq" and f"{QD} = fq" in read(TCP).splitlines(),
+                        "最终检查发现系统默认队列或持久化配置已发生变化。")
             if q.get("changes"):
                 tree=read_tree(q["dev"])
                 require(all(tree.get(slot,[None])[0]=="fq" for slot in q["changes"]),
@@ -3161,7 +3184,8 @@ HELP_DETAILS = """主机与状态
     · 检查本机监听和 UFW，未部署业务仅提醒。公网连通性以外部实测为准。
 
 网络
-    · 保留 mq 根队列和限速策略。回滚后会核对网卡和队列参数再重试。
+    · 自动分配的 mq 0: 只设置系统默认 fq，保留现有子队列，重启后请用 status 核对。
+    · 保留自定义队列和限速策略。单队列回滚后会核对网卡和队列参数再重试。
     · 通过本机路由表识别出口网卡。带宽单位为 Mbps。
 
 管理服务器（--role manager）

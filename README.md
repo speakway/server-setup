@@ -1,4 +1,4 @@
-# Server Setup 1.8
+# Server Setup 1.8.1
 
 Debian 12 / 13、Ubuntu 22.04 / 24.04 服务器初始化脚本。需要 systemd、OpenSSH 和 Python 3，无需 pip。
 
@@ -19,6 +19,16 @@ bash <(curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/i
 | 3 管理服务器 `manager` | 安装或复用 | 80、443 | 跳过 |
 
 SSH 单独管理，UDP 默认不新增。可用 `--role` 指定用途。没有指定用途时，`check`、`apply` 和带有 Docker 或 Node 开关的 `setup` 延续原有逻辑。
+
+## 多队列网卡与 fq
+
+使用 `tc qdisc show dev eth0` 时，请将 `eth0` 换成实际出口网卡名。
+
+- 普通单队列网卡会尝试将自动分配的 `fq_codel` 或 `pfifo_fast` 在运行中切换为 `fq`。
+- 对于 `mq 0:` 下由系统分配的上述子队列，脚本保留当前队列，设置并持久化 `net.core.default_qdisc=fq`。内核用这个默认值创建新的子队列。这样可避免旧版在 `parent :1` 等位置报 `Failed to find specified qdisc`。脚本不会为此重启网卡或强制重启服务器。
+- `status` 分别显示系统默认值和网卡实际队列。当前子队列仍为 `fq_codel` 时可以继续部署，下次正常重启后再复核。看到 `mq` 根队列和 `fq` 子队列即符合预期。自定义队列和限速策略继续保留。
+
+如果旧版在该步骤停止，并明确提示网络已恢复、临时备份已清理，可用上方命令重新下载并执行。使用原来的角色和端口选择即可，检查预览后再确认。
 
 ## 系统时区
 
@@ -181,10 +191,10 @@ python3 /root/server-setup.py komari https://monitor.example.com:4430 --komari-a
 
 AD Key 不写入节点配置。节点独立 Token 存在 `/opt/komari/config.json`，供 Agent 持续运行。重复执行时复用同一面板的本地 Token。重装后若要接回旧节点，将 `--komari-auto` 换成 `--komari-token-file -`，按提示输入旧 Token。
 
-## 手动校验 1.8
+## 手动校验 1.8.1
 
 如需固定 Python 脚本的 SHA-256，可复制下面的命令。下载内容变化时将停止，保留旧文件。
 
 ```bash
-cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo 'd8b1d74113d658036b7367ece240b7f21a7b307eb45f31e25bbd6ae7bedc2701  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
+cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo '871115db6f4b311f2b7a278129a108bef7f48114de43e163f6df3ad62f658e6c  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
 ```
