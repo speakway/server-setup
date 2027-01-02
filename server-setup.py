@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""服务器初始化 1.7
+"""服务器初始化 1.7.1
 Debian 12 / 13 · Ubuntu 22.04 / 24.04 · systemd + OpenSSH
 
 常用命令
@@ -17,7 +17,7 @@ Debian 12 / 13 · Ubuntu 22.04 / 24.04 · systemd + OpenSSH
     python3 server-setup.py apply --no-reboot  # 本次不重启
     python3 server-setup.py --help             # 查看全部选项
 
-Komari 探针（可选）
+Komari Agent（采集端，可选）
     python3 server-setup.py komari https://monitor.example.com:4430 --komari-auto
     python3 server-setup.py apply --hostname HK-EDGE-01 --komari https://monitor.example.com:4430 --komari-auto
     首次自动注册时隐藏输入面板 AD Key。无人值守可改用 --komari-ad-key-file 文件路径。
@@ -840,7 +840,7 @@ def configure_role(args, parser):
 def setup_questions(args, conn):
     require(sys.stdin.isatty(), "setup 需要交互终端。自动执行请使用 apply 和命令行参数。")
     require(conn, "请用 root 密钥直接 SSH 登录服务器再运行 setup。")
-    log("[服务器初始化 1.7 · 回车采用方括号内的默认值]")
+    log("[服务器初始化 1.7.1 · 回车采用方括号内的默认值]")
     field("当前主机名", os.uname().nodename)
     if not args.hostname:
         args.hostname = ask("主机名 [保持不变]", None, hostname_arg)
@@ -868,11 +868,14 @@ def setup_questions(args, conn):
         args.tcp = ask(f"放行 TCP 端口 [{ports or '无'}]  {hint}。例 {example}", None, parse_ports)
     if args.udp is None:
         args.udp = ask("放行 UDP 端口 [无]  回车或 none 不新增。例 443,5000-5010", (), parse_ports)
-    log("\n[可选探针]")
-    agent_default = args.role != "manager"
-    hint = "Y/n" if agent_default else "y/N"
-    if args.komari is None and ask(f"安装 Komari 探针？[{hint}]", agent_default, yes_no):
-        args.komari = ask("Komari 面板 HTTPS 地址 [回车跳过]", None, komari_url)
+    if args.komari is None:
+        log("\n[可选监控]")
+        agent_default = args.role != "manager"
+        hint = "Y/n" if agent_default else "y/N"
+        prompt = (f"安装 Komari Agent（采集端）？[{hint}]\n"
+                  "  需要已有可用的 Komari 面板。可先跳过，等面板部署好后再单独安装。")
+        if ask(prompt, agent_default, yes_no):
+            args.komari = ask("Komari 面板 HTTPS 地址 [回车跳过]", None, komari_url)
     if args.komari and args.komari_token_file is None and args.komari_ad_key_file is None:
         args.komari_auto = True
 
@@ -3214,7 +3217,7 @@ def parser():
     ping.add_argument("--allow-ping", dest="no_ping", action="store_false", help="恢复 Ping 应答")
     p.set_defaults(no_ping=True)
 
-    agent = p.add_argument_group("Komari 探针")
+    agent = p.add_argument_group("Komari Agent（采集端）")
     agent.add_argument("--komari", metavar="URL", help="预览或初始化时一并接入此 HTTPS 面板")
     auth = agent.add_mutually_exclusive_group()
     agent.add_argument("--komari-auto", action="store_true", help="通过面板 AD Key 自动注册新节点")
@@ -3424,7 +3427,7 @@ def main():
             print_ports(args.rules)
             field("Docker / Compose","安装或复用" if args.docker else "跳过")
             field("Remnawave Node","部署或复用（2222/TCP）" if args.node else "跳过")
-            field("Komari 探针", args.komari or "跳过")
+            field("Komari Agent", args.komari or "跳过")
             field("自动重启", "本次跳过" if args.no_reboot else "仅系统要求时，成功后延迟 60 秒")
             if not ask("确认执行初始化？[Y/n]", True, yes_no):
                 log("已取消，未应用配置，未安排重启。")

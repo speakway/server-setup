@@ -1,4 +1,4 @@
-# Server Setup 1.7
+# Server Setup 1.7.1
 
 Debian 12 / 13、Ubuntu 22.04 / 24.04 服务器初始化脚本。需要 systemd、OpenSSH 和 Python 3，无需 pip。
 
@@ -157,9 +157,11 @@ python3 /root/server-setup.py --help
 
 **自动重启**　`setup` 或 `apply` 成功后如存在 `/run/reboot-required`，60 秒后自动重启。加 `--no-reboot` 可跳过本次重启。
 
-## Komari 探针
+## Komari Agent（采集端）
 
-交互引导可选择跳过探针。自动发现首次注册时在终端隐藏输入 AD Key。不要把密钥写进命令、仓库或问题反馈。单独安装时替换示例面板地址。
+这里仅安装本机采集端，需要已有可用的 Komari 面板。管理服务器默认跳过（[y/N]），普通服务器和节点机默认安装（[Y/n]）。如果打算在管理机上部署面板，可先跳过，等面板可用后再单独安装 Agent 监控本机。
+
+自动发现首次注册时在终端隐藏输入 AD Key。不要把密钥写进命令、仓库或问题反馈。单独安装时替换示例面板地址。
 
 ```bash
 python3 /root/server-setup.py komari https://monitor.example.com:4430 --komari-auto
@@ -167,10 +169,10 @@ python3 /root/server-setup.py komari https://monitor.example.com:4430 --komari-a
 
 AD Key 不写入节点配置。节点独立 Token 存在 `/opt/komari/config.json`，供 Agent 持续运行。重复执行时复用同一面板的本地 Token。重装后若要接回旧节点，将 `--komari-auto` 换成 `--komari-token-file -`，按提示输入旧 Token。
 
-## 手动校验 1.7
+## 手动校验 1.7.1
 
 如需固定 Python 脚本的 SHA-256，可复制下面的命令。下载内容变化时将停止，保留旧文件。
 
 ```bash
-cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo 'a04225f599f51d83cf6abce8a7bd57b40b47fc2842f3864477f57b820a6fd4cc  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
+cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo '83456bbaf58f017e055b5d5b67ff896765a38e6d0144bcd475a5b7f5c7225536  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
 ```
