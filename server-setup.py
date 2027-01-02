@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""服务器初始化 1.7.1
+"""服务器初始化 1.8
 Debian 12 / 13 · Ubuntu 22.04 / 24.04 · systemd + OpenSSH
 
 常用命令
@@ -34,11 +34,13 @@ Komari Agent（采集端，可选）
     · 普通服务器默认 TCP 443，节点机 443、2222，管理服务器 80、443。
     · --tcp none 不新增公网 TCP，已有规则不会删除。
     · 检查 Swap，升级软件，解除 APT 更新任务屏蔽并启用安全更新，清理无用依赖。
-    · 检查时间和磁盘，限制 journald 日志。只有指定 --hostname 才改主机名。
+    · 系统时区默认 UTC，检查时间同步和磁盘，限制 journald 日志。只有指定 --hostname 才改主机名。
     · 最终检查通过后删除临时备份。仅在系统要求时延迟 60 秒重启。
 """
 
 import argparse
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import NamedTuple
 from collections import deque
 import contextlib
@@ -840,7 +842,7 @@ def configure_role(args, parser):
 def setup_questions(args, conn):
     require(sys.stdin.isatty(), "setup 需要交互终端。自动执行请使用 apply 和命令行参数。")
     require(conn, "请用 root 密钥直接 SSH 登录服务器再运行 setup。")
-    log("[服务器初始化 1.7.1 · 回车采用方括号内的默认值]")
+    log("[服务器初始化 1.8 · 回车采用方括号内的默认值]")
     field("当前主机名", os.uname().nodename)
     if not args.hostname:
         args.hostname = ask("主机名 [保持不变]", None, hostname_arg)
@@ -864,8 +866,10 @@ def setup_questions(args, conn):
     if args.tcp is None:
         ports = ",".join(str(lo) for lo,_ in default_tcp(args) if lo!=conn[3])
         hint = "回车采用默认值，none 不新增" if ports else "回车或 none 不新增"
-        example = "80,443,8000-8010" if args.role == "manager" else "443,2222,8000-8010"
-        args.tcp = ask(f"放行 TCP 端口 [{ports or '无'}]  {hint}。例 {example}", None, parse_ports)
+        example = "例 443,2222,8000-8010"
+        if args.role == "manager":
+            example = "\n  仅 HTTPS 可填 443。需要 HTTP 跳转或 HTTP-01 验证时保留 80"
+        args.tcp = ask(f"放行 TCP 端口 [{ports or '无'}]  {hint}。{example}", None, parse_ports)
     if args.udp is None:
         args.udp = ask("放行 UDP 端口 [无]  回车或 none 不新增。例 443,5000-5010", (), parse_ports)
     if args.komari is None:
@@ -1177,6 +1181,62 @@ def host_aliases(text, name):
         body += f"127.0.1.1\t{name}\t{HOST_TAG}\n"
     return body
 
+def timezone_arg(value):
+    # 只接受单个 IANA 名称，避免路径穿越或向 timedatectl 传入选项。
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*", value) \
+            or value in ("localtime", "posixrules") or value.startswith(("right/", "posix/")):
+        raise argparse.ArgumentTypeError("请填写 IANA 时区名，例如 UTC 或 Asia/Shanghai。")
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        raise argparse.ArgumentTypeError("未知时区，请用 timedatectl list-timezones 核对，或检查 tzdata。") from None
+    return value
+
+def current_zone():
+    try:
+        return cmd("timedatectl", "show", "-p", "Timezone", "--value", timeout=5, optional=True)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+def same_zone(current, target):
+    return current == target or {current, target} == {"Etc/UTC", "UTC"}
+
+def set_host_zone(target):
+    before = current_zone()
+    require(before, "无法读取当前时区，请检查 timedatectl 和 systemd-timedated。")
+    if same_zone(before, target):
+        return before
+    try:
+        cmd("timedatectl", "set-timezone", target)
+        actual = current_zone()
+        require(same_zone(actual, target), f"时区复核失败，目标 {target}，实际 {actual or '未知'}。")
+        return actual
+    except BaseException:
+        try:
+            if current_zone() != before:
+                cmd("timedatectl", "set-timezone", before)
+                require(current_zone() == before, "恢复时区后复核失败。")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            log(f"注意：未能确认时区已恢复，请核对 timedatectl，原时区为 {before}。")
+        raise
+
+def show_time(zone, target=None, report=None):
+    log("\n[系统时间]")
+    label = zone or "无法确认"
+    if target:
+        label = f"{zone}（保持）" if same_zone(zone, target) else change(label, target)
+    sync = clock_status()
+    if report:
+        report("系统时区", label, "ok" if zone else "warn")
+        report("时钟同步", sync, "ok" if sync == "已同步" else "warn")
+    else:
+        field("系统时区", label)
+        field("时钟同步", sync + "（仅检查）")
+    now = datetime.now(timezone.utc)
+    field("UTC 时间", now.strftime("%Y-%m-%d %H:%M:%S"))
+    field("北京时间", now.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S"))
+
+
 def host_plan(args):
     owned(JOURNAL)
     if args.hostname:
@@ -1187,7 +1247,7 @@ def host_plan(args):
 
 def host_settings(args):
     global PHASE
-    PHASE = "设置主机名与系统日志"
+    PHASE = "设置主机名、系统日志与时区"
     host_plan(args)
     log("\n[主机名与系统日志]")
     name = args.hostname.lower() if args.hostname else None
@@ -1212,6 +1272,7 @@ def host_settings(args):
             cmd("systemctl", "restart", "systemd-journald.service")
         require(cmd("systemctl","is-active","systemd-journald.service") == "active", "journald 未运行。")
         field("journald 配置", "磁盘 100 MiB，内存 30 MiB，保留 7 天，开启压缩")
+        zone = set_host_zone(args.timezone or "UTC")
     except BaseException:
         for path, (data, mode) in reversed(changed.items()):
             try:
@@ -1229,6 +1290,7 @@ def host_settings(args):
                 except (OSError, RuntimeError, subprocess.TimeoutExpired):
                     log(f"注意：请核实 {path} 的运行状态。")
         raise
+    show_time(zone)
 
 def clock_status():
     try:
@@ -1575,7 +1637,6 @@ def docker_info(report):
 def preview_system(args):
     current = os.uname().nodename
     field("主机名", change(current, args.hostname.lower() if args.hostname else current))
-    field("时钟同步", clock_status() + "（仅检查）")
     field("journald 计划", "磁盘 100 MiB，内存 30 MiB，保留 7 天，开启压缩")
     for path, desc, issue in filesystems():
         field("磁盘 " + path, desc + ("，注意 " + issue if issue else ""))
@@ -1754,8 +1815,7 @@ def system_status(options=None, limit=True):
     with probe("磁盘"):
         for path, desc, issue in filesystems():
             report("磁盘 " + path, desc + ("，" + issue if issue else ""), "warn" if issue else "ok")
-    sync = clock_status()
-    report("时钟同步", sync, "ok" if sync=="已同步" else "warn")
+    show_time(current_zone(), report=report)
     log("\n[网络与登录]")
     for key in (CC,QD,RX,TX,AUTO,PING4,PING6):
         with probe(LABELS[key]):
@@ -1829,6 +1889,7 @@ def describe(conn, mbps, rtt, args):
     field("SSH 端口", conn[3] if conn else "未检测到 SSH 会话")
     field("当前 root 会话", session_auth(conn)[1])
     field("root 密码登录", "已禁止（保持）" if ssh_ok(cfg) else root_policy(cfg) + " → 目标禁止")
+    show_time(current_zone(), target=args.timezone)
     log("")
     log("[Swap 计划]")
     size, why = swap_plan(ram, swap)
@@ -3020,6 +3081,7 @@ def apply_config(args,conn,key=None):
     require(not reboot_pending(), "系统已有重启或关机计划，暂不修改配置。")
     apt_preflight(args)
     installing_ufw = not shutil.which("ufw")
+    require(current_zone(), "无法读取系统时区，请先检查 timedatectl 和 systemd-timedated。")
     ensure_swap()
     if args.docker:
         ensure_docker(getattr(args, "role", None) == "manager")
@@ -3088,6 +3150,8 @@ def apply_config(args,conn,key=None):
     finish_reboot(args)
 
 HELP_DETAILS = """主机与状态
+    · 默认将宿主机设为 UTC。自定义示例  --timezone Asia/Shanghai。重跑时请保留自定义参数。
+    · 预览、执行后和 status 显示 UTC 与北京时间。仅检查时钟同步，不切换时间源。
     · 主机名示例  --hostname HK-EDGE-01  适用于 setup、check 和 apply。系统名转为小写。
     · 首次自动发现时，面板按输入大小写显示 Auto-HK-EDGE-01。复用 Token 不改面板名。
     · 省略 --hostname 保留系统名。单独运行 komari 时自动发现使用当前主机名。
@@ -3186,7 +3250,8 @@ def parser():
     p._optionals.title = "帮助"
     p.add_argument("-h", "--help", action="help", help="显示使用说明并退出")
 
-    host = p.add_argument_group("服务器用途与名称")
+    host = p.add_argument_group("服务器用途、名称与时区")
+    host.add_argument("--timezone", type=timezone_arg, metavar="时区", help="宿主机 IANA 时区，默认 UTC。例如 Asia/Shanghai")
     host.add_argument("--role", choices=ROLES, help="general 普通服务器，node 节点机，manager 管理服务器。用于 setup、check 和 apply")
     host.add_argument("--hostname", type=hostname_arg, metavar="名称", help="设置系统主机名，并用于 Komari 首次自动发现")
     net = p.add_argument_group("带宽与内存")
@@ -3253,6 +3318,11 @@ def main():
     args = p.parse_args()
     require(sys.platform == "linux" and os.geteuid() == 0, "请在 Linux 服务器上用 root 运行。")
     args.guided = args.action == "setup"
+    if args.action in ("setup", "apply", "check"):
+        if args.timezone is None:
+            args.timezone = "UTC"
+    elif args.timezone is not None:
+        p.error("--timezone 仅用于 setup、check 或 apply。")
     if args.action not in ("setup","apply","check") and any(x is not None for x in
             (args.role,args.docker,args.node,args.node_key_file,args.wait_traffic,args.rtt_port,args.ping_target)):
         p.error("服务器用途、Docker、Node 和采样参数仅用于 setup、check 或 apply。")
@@ -3417,6 +3487,7 @@ def main():
             PHASE = "确认初始化"
             log("\n[最后确认]")
             field("主机名", args.hostname.lower() if args.hostname else os.uname().nodename)
+            field("目标时区", args.timezone)
             if args.role:
                 field("服务器用途", ROLES[args.role])
             if args.role != "manager":
@@ -3448,7 +3519,7 @@ if __name__ == "__main__":
             log("本次没有安排重启。可使用 komari 命令单独重试，无需重跑初始化。")
         elif PHASE == "初始化后重启":
             log("配置已经生效。请核对重启定时器状态，避免重复安排。")
-        elif PHASE in ("最终检查","系统更新与软件包清理","设置主机名与系统日志","检查软件包与磁盘空间"):
+        elif PHASE in ("最终检查","系统更新与软件包清理","设置主机名、系统日志与时区","检查软件包与磁盘空间"):
             log("本次未安排重启。已安装的软件包和已启用的 Swap 会保留。")
         if PENDING.is_file():
             log("配置未完成，请保留原连接，必要时执行 rollback。")

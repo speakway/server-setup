@@ -1,4 +1,4 @@
-# Server Setup 1.7.1
+# Server Setup 1.8
 
 Debian 12 / 13、Ubuntu 22.04 / 24.04 服务器初始化脚本。需要 systemd、OpenSSH 和 Python 3，无需 pip。
 
@@ -20,6 +20,18 @@ bash <(curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/i
 
 SSH 单独管理，UDP 默认不新增。可用 `--role` 指定用途。没有指定用途时，`check`、`apply` 和带有 Docker 或 Node 开关的 `setup` 延续原有逻辑。
 
+## 系统时区
+
+三种角色都默认使用 `UTC`，无需额外回答问题。现有时区是 `UTC` 或 `Etc/UTC` 时跳过写入。需要其他时区，在每次初始化时指定 `--timezone`，例如 `Asia/Shanghai`。修改宿主机时区可能改变按本地时间触发的计划任务，脚本不修改容器环境变量、数据库或面板的时区设置。
+
+```bash
+python3 /root/server-setup.py check --role manager
+python3 /root/server-setup.py setup --role manager --timezone Asia/Shanghai
+python3 /root/server-setup.py status
+```
+
+`check` 只预览变化，`status` 只显示实际时区。执行时先读取原时区，写入后重新核对，失败会尝试恢复原时区。预览、执行后和状态检查均显示 UTC 时间、北京时间和 NTP 同步状态。脚本不会调整时间源。
+
 ## 管理服务器
 
 准备好 Docker Engine、Compose 和系统基础环境，供后续部署反向代理、面板或订阅服务。安装阶段不部署业务容器、数据库、Remnawave Node 或 Docker 管理面板。Komari Agent 默认跳过，按需开启。
@@ -32,7 +44,7 @@ python3 /root/server-setup.py setup --role manager
 ```
 
 - 系统仍配置 SSH、UFW、BBR 和 fq、Swap、系统日志及安全更新。跳过带宽输入、连接采样与 Ping 测量，保留 TCP 缓冲区上限。管理模式不接受 Node 部署或带宽、RTT 调优参数。
-- 默认开放 80、443 供反向代理使用。仅需 HTTPS 可填 `443`，暂不对外提供服务可填 `none`。已有放行规则保留，不会自动关闭 2222。
+- 默认开放 80、443 供反向代理使用。只提供 HTTPS 且使用 DNS-01 或 TLS-ALPN-01 验证时可填 `443`。需要 Traefik 在源站接收 HTTP 并跳转，或使用 HTTP-01 验证时保留 80。暂不对外提供服务可填 `none`。已有放行规则保留，不会自动关闭 80 或 2222。若只提供 HTTPS，也请取消 Traefik 的公网 80 端口映射。
 - 新装使用 Docker 官方 APT 源（[Debian](https://docs.docker.com/engine/install/debian/) / [Ubuntu](https://docs.docker.com/engine/install/ubuntu/)）。安装时禁止 APT 移除冲突包。仅在新装且没有 `/etc/docker/daemon.json` 时写入 [json-file 日志轮转](https://docs.docker.com/engine/logging/drivers/json-file/)，默认每个容器最多保留 3 个 10 MiB 文件。已有 Docker 复用原日志配置，检查服务与 Compose，缺插件时尝试从现有软件源补装。
 - [Docker 发布的端口可能绕过 UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)。建议只公开反向代理端口，数据库和缓存留在容器网络内。后续网络回滚会保留已安装的软件、Docker 软件源和日志配置。
 
@@ -169,10 +181,10 @@ python3 /root/server-setup.py komari https://monitor.example.com:4430 --komari-a
 
 AD Key 不写入节点配置。节点独立 Token 存在 `/opt/komari/config.json`，供 Agent 持续运行。重复执行时复用同一面板的本地 Token。重装后若要接回旧节点，将 `--komari-auto` 换成 `--komari-token-file -`，按提示输入旧 Token。
 
-## 手动校验 1.7.1
+## 手动校验 1.8
 
 如需固定 Python 脚本的 SHA-256，可复制下面的命令。下载内容变化时将停止，保留旧文件。
 
 ```bash
-cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo '83456bbaf58f017e055b5d5b67ff896765a38e6d0144bcd475a5b7f5c7225536  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
+cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo 'd8b1d74113d658036b7367ece240b7f21a7b307eb45f31e25bbd6ae7bedc2701  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
 ```
