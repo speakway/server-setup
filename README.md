@@ -1,4 +1,4 @@
-# Server Setup 1.8.1
+# Server Setup 1.8.2
 
 Debian 12 / 13、Ubuntu 22.04 / 24.04 服务器初始化脚本。需要 systemd、OpenSSH 和 Python 3，无需 pip。
 
@@ -25,8 +25,8 @@ SSH 单独管理，UDP 默认不新增。可用 `--role` 指定用途。没有�
 使用 `tc qdisc show dev eth0` 时，请将 `eth0` 换成实际出口网卡名。
 
 - 普通单队列网卡会尝试将自动分配的 `fq_codel` 或 `pfifo_fast` 在运行中切换为 `fq`。
-- 对于 `mq 0:` 下由系统分配的上述子队列，脚本保留当前队列，设置并持久化 `net.core.default_qdisc=fq`。内核用这个默认值创建新的子队列。这样可避免旧版在 `parent :1` 等位置报 `Failed to find specified qdisc`。脚本不会为此重启网卡或强制重启服务器。
-- `status` 分别显示系统默认值和网卡实际队列。当前子队列仍为 `fq_codel` 时可以继续部署，下次正常重启后再复核。看到 `mq` 根队列和 `fq` 子队列即符合预期。自定义队列和限速策略继续保留。
+- 对于 `mq 0:` 下由系统分配的上述子队列，脚本保留当前队列，设置并持久化 `net.core.default_qdisc=fq`。内核用这个默认值创建新的子队列。这样可避免旧版在 `parent :1` 等位置报 `Failed to find specified qdisc`。脚本保留网卡当前连接，等初始化成功后再判断是否需要重启。
+- `status` 分别显示系统默认值和网卡实际队列。重启后请用 `python3 /root/server-setup.py status` 复核。看到 `mq` 根队列和 `fq` 子队列即符合预期。自定义队列和限速策略继续保留。
 
 如果旧版在该步骤停止，并明确提示网络已恢复、临时备份已清理，可用上方命令重新下载并执行。使用原来的角色和端口选择即可，检查预览后再确认。
 
@@ -177,7 +177,18 @@ python3 /root/server-setup.py --help
 - `status` 只读检查本机状态，默认根据 UFW 当前规则查看监听。要核对指定规则，可加与初始化相同的 `--tcp`、`--udp` 和 `--allow-from`。本机监听不代表外网一定可达。
 - `rollback` 仅在中断或自动恢复失败且仍有备份时使用，恢复本次网络、SSH 和防火墙变更。不会降级软件、移除 Swap 或取消已配置的自动更新。成功后临时备份会删除。
 
-**自动重启**　`setup` 或 `apply` 成功后如存在 `/run/reboot-required`，60 秒后自动重启。加 `--no-reboot` 可跳过本次重启。
+## 初始化后自动重启
+
+三个角色均适用。`setup` 或 `apply` 全部成功后，满足以下任一条件就安排 **60 秒后重启**，届时 SSH 和业务连接会断开。
+
+- 系统存在 `/run/reboot-required` 标记。
+- 本次把系统默认队列从 `fq_codel` 或 `pfifo_fast` 改为 `fq` 并持久化，结束时同一出口网卡的 `mq 0:` 下仍有待切换的系统子队列。
+
+两项同时满足也只安排一次。单队列已在线切换、所有子队列已是 `fq`、无法确认网卡或默认值原本就是 `fq` 时，不会因网卡队列重启。初始化失败、取消或只读检查都不会新增重启计划。
+
+- 如需留到维护窗口再手动重启，运行初始化命令时加 `--no-reboot`。
+- 若已开始倒计时，在 60 秒内执行 `systemctl stop maintenance-reboot.timer` 可取消本次计划。
+- 重启后请运行 `python3 /root/server-setup.py status`，检查系统默认队列和出口网卡实际子队列。
 
 ## Komari Agent（采集端）
 
@@ -191,10 +202,10 @@ python3 /root/server-setup.py komari https://monitor.example.com:4430 --komari-a
 
 AD Key 不写入节点配置。节点独立 Token 存在 `/opt/komari/config.json`，供 Agent 持续运行。重复执行时复用同一面板的本地 Token。重装后若要接回旧节点，将 `--komari-auto` 换成 `--komari-token-file -`，按提示输入旧 Token。
 
-## 手动校验 1.8.1
+## 手动校验 1.8.2
 
 如需固定 Python 脚本的 SHA-256，可复制下面的命令。下载内容变化时将停止，保留旧文件。
 
 ```bash
-cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo '871115db6f4b311f2b7a278129a108bef7f48114de43e163f6df3ad62f658e6c  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
+cd /root && curl -fsSL https://raw.githubusercontent.com/speakway/server-setup/main/server-setup.py -o server-setup.py.new && echo '32903f4cc66e5bd4401db362b3daefe50dcc1b6cd618dd22607053fc84ea5002  server-setup.py.new' | sha256sum -c - && mv -fT server-setup.py.new server-setup.py && python3 server-setup.py setup
 ```

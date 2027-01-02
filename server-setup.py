@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""服务器初始化 1.8.1
+"""服务器初始化 1.8.2
 Debian 12 / 13 · Ubuntu 22.04 / 24.04 · systemd + OpenSSH
 
 常用命令
@@ -35,7 +35,7 @@ Komari Agent（采集端，可选）
     · --tcp none 不新增公网 TCP，已有规则不会删除。
     · 检查 Swap，升级软件，解除 APT 更新任务屏蔽并启用安全更新，清理无用依赖。
     · 系统时区默认 UTC，检查时间同步和磁盘，限制 journald 日志。只有指定 --hostname 才改主机名。
-    · 最终检查通过后删除临时备份。仅在系统要求时延迟 60 秒重启。
+    · 最终检查通过后删除临时备份。系统要求或本次切换 fq 仍需重建多队列时，成功后延迟 60 秒重启。
 """
 
 import argparse
@@ -71,6 +71,7 @@ NET_CLASS = Path("/sys/class/net")
 REBOOT_REQUIRED = Path("/run/reboot-required")
 SHUTDOWN_PLAN = Path("/run/systemd/shutdown/scheduled")
 REBOOT_UNIT = "maintenance-reboot"
+REBOOT_PREVIEW = "系统要求或本次改为 fq 后多队列仍待切换时，成功后延迟 60 秒重启，SSH 将断开"
 SSH = Path("/etc/ssh/sshd_config.d/00-00-root-login.conf")
 TCP = Path("/etc/sysctl.d/99-zz-network-tuning.conf")
 UFW_SYSCTL = Path("/etc/ufw/sysctl.conf")
@@ -842,7 +843,7 @@ def configure_role(args, parser):
 def setup_questions(args, conn):
     require(sys.stdin.isatty(), "setup 需要交互终端。自动执行请使用 apply 和命令行参数。")
     require(conn, "请用 root 密钥直接 SSH 登录服务器再运行 setup。")
-    log("[服务器初始化 1.8.1 · 回车采用方括号内的默认值]")
+    log("[服务器初始化 1.8.2 · 回车采用方括号内的默认值]")
     field("当前主机名", os.uname().nodename)
     if not args.hostname:
         args.hostname = ask("主机名 [保持不变]", None, hostname_arg)
@@ -964,11 +965,17 @@ def tree_label(dev, tree):
             kind += "（子队列 " + " / ".join(leaves) + "）"
     return f"{dev}  {kind}"
 
+def pending_mq(tree):
+    if tree.get("root") != ["mq", "0:"]:
+        return False
+    leaves = [(slot, kind, handle) for slot, (kind, handle) in tree.items() if slot != "root"]
+    return (all(re.fullmatch(r"(?:0)?:[0-9A-Fa-f]+", slot) and handle == "0:"
+                and kind in ("fq", "fq_codel", "pfifo_fast") for slot, kind, handle in leaves)
+            and any(kind != "fq" for _, kind, _ in leaves))
+
 def queue_note(dev, tree, default):
-    if default == "fq" and tree.get("root") == ["mq", "0:"] and any(
-            v[0] in ("fq_codel", "pfifo_fast") and v[1] == "0:"
-            for k, v in tree.items() if k != "root"):
-        log(f"提示：系统默认已是 fq，{dev} 仍有其他子队列。下次重启后用 tc qdisc show dev {dev} 复核。")
+    if default == "fq" and pending_mq(tree):
+        log(f"提示：系统默认已是 fq，{dev} 仍有其他子队列。重启后用 tc qdisc show dev {dev} 复核。")
 
 def fq_plan():
     default = netval(QD)
@@ -2659,14 +2666,41 @@ def reboot_pending():
     return SHUTDOWN_PLAN.exists() or cmd(
         "systemctl","is-active",REBOOT_UNIT+".timer",optional=True) in ("active","activating")
 
-def finish_reboot(args):
+def mq_reboot_reason(q):
+    # 只处理本次实际改变默认值的网卡，避免多次执行或重启后仍未切换时反复重启。
+    if not (q and q.get("manage") and q.get("dev") and
+            q.get("default") in ("fq_codel", "pfifo_fast") and pending_mq(q["tree"])):
+        return ""
+    dev, tree = outlet()
+    if dev != q["dev"] or not tree:
+        log("提示：未能复核原出口网卡，不因队列变更安排重启。")
+        return ""
+    if not pending_mq(tree):
+        return ""
+    if netval(QD) != "fq" or f"{QD} = fq" not in read(TCP).splitlines():
+        log("提示：未确认 fq 默认值及持久化配置，不因队列变更安排重启。")
+        return ""
+    return f"{dev} 的多队列仍有子队列待切换到 fq"
+
+def finish_reboot(args, q=None):
     global PHASE
     PHASE="初始化后重启"
-    if args.action!="apply" or not REBOOT_REQUIRED.is_file():
-        log("未发现 /run/reboot-required，本次不安排重启。")
+    if args.action!="apply":
         return
+    reasons = ["系统要求重启"] if REBOOT_REQUIRED.is_file() else []
+    try:
+        queue_reason = mq_reboot_reason(q)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        log("提示：队列复核失败，不因队列变更安排重启。", exc)
+        queue_reason = ""
+    if queue_reason:
+        reasons.append(queue_reason)
+    if not reasons:
+        log("本次无需自动重启。")
+        return
+    field("重启原因", " / ".join(reasons))
     if args.no_reboot:
-        log("提示：系统需要重启，已按 --no-reboot 跳过。")
+        log("提示：已按 --no-reboot 跳过，请在方便时手动重启。")
         return
     if reboot_pending():
         log("提示：已有重启或关机计划，本次不重复安排。")
@@ -2674,7 +2708,7 @@ def finish_reboot(args):
     # 由 systemd 在脚本退出后执行一次，断开 SSH 不影响计时；不会变更日常更新策略。
     ctl=shutil.which("systemctl")
     require(ctl and shutil.which("systemd-run"), "缺少 systemd-run 或 systemctl，未安排重启。")
-    log("系统报告需要重启，正在安排 60 秒后重启。届时 SSH 和节点连接将中断。")
+    log("正在安排 60 秒后重启。届时 SSH 和节点连接将中断。")
     log(f"如需取消倒计时，请执行 systemctl stop {REBOOT_UNIT}.timer")
     cmd("systemd-run","--unit="+REBOOT_UNIT,"--on-active=60s",
         "--timer-property=AccuracySec=1s",ctl,"reboot")
@@ -3170,7 +3204,7 @@ def apply_config(args,conn,key=None):
         log("✓ 服务器基础配置已生效。接下来独立安装探针，失败时保留基础配置。")
         komari_start(args.komari_plan, update=False)
     log(f"初始化完成，耗时 {time.monotonic()-STARTED:.1f} 秒。")
-    finish_reboot(args)
+    finish_reboot(args, q)
 
 HELP_DETAILS = """主机与状态
     · 默认将宿主机设为 UTC。自定义示例  --timezone Asia/Shanghai。重跑时请保留自定义参数。
@@ -3248,7 +3282,9 @@ Komari Agent（可选）
     · 手工安装的同名服务不会被接管。仅检查本机服务，是否上报成功以面板为准。
 
 重启
-    · apply 成功且存在 /run/reboot-required 时，临时创建 maintenance-reboot.timer。
+    · setup 或 apply 成功后，存在 /run/reboot-required 时安排重启。
+    · 本次默认队列改为 fq 后，同一出口网卡仍有待切换的系统多队列时也会安排重启。
+    · 两种原因共用一个 maintenance-reboot.timer。默认值已是 fq 时不会因队列重复重启。
     · 60 秒后重启，SSH 和节点会断开。--no-reboot 可跳过本次重启。
     · 如需取消倒计时，请在重启前执行
       systemctl stop maintenance-reboot.timer
@@ -3450,7 +3486,7 @@ def main():
         return
     if args.action == "apply":
         step(1, "检测主机并预览变更")
-        field("完成后重启","本次跳过" if args.no_reboot else "仅系统要求时，成功后延迟 60 秒自动重启")
+        field("完成后重启","本次跳过" if args.no_reboot else REBOOT_PREVIEW)
     else:
         log("[只读检查 · 不修改系统]")
     if args.role:
@@ -3523,7 +3559,7 @@ def main():
             field("Docker / Compose","安装或复用" if args.docker else "跳过")
             field("Remnawave Node","部署或复用（2222/TCP）" if args.node else "跳过")
             field("Komari Agent", args.komari or "跳过")
-            field("自动重启", "本次跳过" if args.no_reboot else "仅系统要求时，成功后延迟 60 秒")
+            field("自动重启", "本次跳过" if args.no_reboot else REBOOT_PREVIEW)
             if not ask("确认执行初始化？[Y/n]", True, yes_no):
                 log("已取消，未应用配置，未安排重启。")
                 return
